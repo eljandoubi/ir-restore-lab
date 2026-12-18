@@ -4,6 +4,7 @@ import json
 import numpy as np
 import pytest
 import torch
+from helpers import BrightBox, pred
 from torch import nn
 from torchvision.ops.misc import FrozenBatchNorm2d
 
@@ -152,29 +153,6 @@ def test_a_loss_that_is_not_finite_stops_the_training(monkeypatch):
         train_detector(frames, boxes, iterations=3, batch_size=2)
 
 
-class BrightBox(nn.Module):
-    """Stand-in detector: the bounding box of the bright pixels of each image."""
-
-    def forward(self, images):
-        assert not self.training
-        found = []
-        for image in images:
-            assert image.shape[0] == 3
-            ys, xs = torch.nonzero(image[0] > 0.5, as_tuple=True)
-            if len(ys) == 0:
-                found.append(pred([], []))
-                continue
-            corners = [xs.min(), ys.min(), xs.max() + 1, ys.max() + 1]
-            found.append(
-                {
-                    "boxes": torch.stack(corners).float()[None],
-                    "scores": torch.tensor([0.9]),
-                    "labels": torch.tensor([1]),
-                }
-            )
-        return found
-
-
 def box_frames(n=4, size=64):
     frames = torch.full((n, 1, size, size), 0.1)
     boxes = []
@@ -183,14 +161,6 @@ def box_frames(n=4, size=64):
         frames[i, 0, y0:y1, x0:x1] = 0.9
         boxes.append(np.array([[x0, y0, x1, y1]], dtype=np.float32))
     return frames, boxes
-
-
-def pred(boxes, scores):
-    return {
-        "boxes": torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4),
-        "scores": torch.tensor(scores, dtype=torch.float32),
-        "labels": torch.ones(len(scores), dtype=torch.int64),
-    }
 
 
 def test_a_perfect_detection_scores_one():
