@@ -88,7 +88,7 @@ def image_rows(n, seed):
 def contrast_rows(n, seed):
     return [
         {"n_train": n, "seed": seed, "contrast": "flow_8 - unet_l1"}
-        | {"metric": "psnr", "family": family, "mean": 1.0 + 0.1 * seed}
+        | {"metric": "psnr", "family": family, "scenes": 8, "mean": 1.0 + 0.1 * seed}
         | {"low": 0.5 + 0.1 * seed, "high": 1.5 + 0.1 * seed}
         for family in (*FAMILIES, "all")
     ]
@@ -106,7 +106,7 @@ def detection_rows(n, seed):
 def stability_rows(n, seed):
     return [
         {"n_train": n, "seed": seed, "method": method, "K": k, "family": family}
-        | {"n_pairs": 4, "flicker": value + 0.001 * seed}
+        | {"n_pairs": 4, "static_share": 0.8, "flicker": value + 0.001 * seed}
         for family in FAMILIES
         for (method, k), value in STABILITY.items()
     ]
@@ -122,7 +122,7 @@ DETECTOR = {
     ],
 }
 COST = {
-    "settings": {"device": "cpu"},
+    "settings": {"device": "cpu", "frame_size": 256, "batch": 16},
     "rows": [
         {"method": "unet_l1", "K": None, "device": "cuda"}
         | {"parameters": 2809537, "ms_per_frame": 3.25},

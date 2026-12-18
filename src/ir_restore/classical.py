@@ -11,7 +11,7 @@ import torch
 from scipy import ndimage
 from skimage.restoration import denoise_tv_chambolle
 
-from ir_restore.data import load_cache, select_indices, to_tensor
+from ir_restore.data import cache_fingerprint, load_cache, select_indices, to_tensor
 from ir_restore.degrade import FAMILIES, TEST_SEVERITY, degrade_test_frames
 from ir_restore.metrics import Lpips, psnr, score_frames
 from ir_restore.restore import restore_frames
@@ -134,12 +134,21 @@ def evaluate_classical(
     selection = {
         "severity": TEST_SEVERITY,
         "validation_frames": len(val),
+        "cache": cache_fingerprint(cache),
         "choice": choice,
     }
     (out / "classical_choice.json").write_text(json.dumps(selection, indent=1))
-    table = {"n_frames": len(positions), "rows": rows}
+    table = {
+        "n_frames": len(positions),
+        "cache": selection["cache"],
+        "rows": rows,
+    }
     (out / "classical_rows.json").write_text(json.dumps(table, indent=1))
-    frames = {"positions": positions.tolist(), "frames": per_frame}
+    frames = {
+        "positions": positions.tolist(),
+        "cache": selection["cache"],
+        "frames": per_frame,
+    }
     (out / "classical_frames.json").write_text(
         json.dumps(frames, separators=(",", ":"))
     )

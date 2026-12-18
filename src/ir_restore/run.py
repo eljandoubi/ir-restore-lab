@@ -14,8 +14,10 @@ from ir_restore.classical import classical_restorer
 from ir_restore.cost import cost_settings, measure_cost
 from ir_restore.data import (
     boxes_of,
+    cache_fingerprint,
     draw_training_frames,
     load_cache,
+    scenes_of,
     select_indices,
     to_tensor,
 )
@@ -46,6 +48,7 @@ CONTRAST_METRICS = ("psnr", "lpips")
 BOOTSTRAP_RESAMPLES = 1000
 LEARNING_RATE = 3e-4
 COST_BATCH = 16
+COST_KS = (1, 2, 4, 8)
 FULL = {"base": 32, "batch_size": 16, "crop": 128}
 SMALL = {"base": 8, "batch_size": 4, "crop": 32}
 TRAINING_KEYS = (
@@ -58,6 +61,7 @@ TRAINING_KEYS = (
     "base",
     "pool_frames",
     "frame_size",
+    "cache",
 )
 
 
@@ -126,11 +130,22 @@ def mean_over_families(rows: list[dict]) -> list[dict]:
     ]
 
 
-def load_classical(results_dir, positions: np.ndarray) -> tuple[list[dict], dict]:
+def load_classical(
+    results_dir, positions: np.ndarray, cache_id: str
+) -> tuple[list[dict], dict]:
     """Rows and per-frame scores of ir-restore-classical for these test positions."""
     folder = Path(results_dir)
-    rows = json.loads((folder / "classical_rows.json").read_text())["rows"]
+    table = json.loads((folder / "classical_rows.json").read_text())
     frames = json.loads((folder / "classical_frames.json").read_text())
+    for name, found in (
+        ("classical_rows.json", table),
+        ("classical_frames.json", frames),
+    ):
+        if found.get("cache") != cache_id:
+            raise ValueError(
+                f"{name} was made from another cache: run ir-restore-classical "
+                "again on this cache"
+            )
     if frames["positions"] != positions.tolist():
         raise ValueError(
             "classical_frames.json was made for other test frames: run "
@@ -140,37 +155,44 @@ def load_classical(results_dir, positions: np.ndarray) -> tuple[list[dict], dict
         family: {name: np.asarray(values) for name, values in scores.items()}
         for family, scores in frames["frames"].items()
     }
-    return rows, per_frame
+    return table["rows"], per_frame
 
 
 def contrast_rows(
-    per_frame: dict, k: int, resamples: int = BOOTSTRAP_RESAMPLES, seed: int = 0
+    per_frame: dict,
+    k: int,
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = 0,
+    groups=None,
 ) -> list[dict]:
     """Paired bootstrap of flow_K minus unet_l1 and of unet_l1 minus classical."""
     # per_frame[method, K][family][metric] holds per-frame scores; the family "all"
-    # averages the five families of each frame before the frames are resampled
+    # averages the five families of each frame before the frames are resampled;
+    # `groups` gives the scene of each frame, and then whole scenes are resampled
     flow, unet, classical = ("flow", k), ("unet_l1", None), ("classical", None)
+    scenes = None if groups is None else len(set(groups))
     rows = []
     for first, second in ((flow, unet), (unet, classical)):
         name = f"{method_label(*first)} - {method_label(*second)}"
         for metric in CONTRAST_METRICS:
-            groups = {
+            by_family = {
                 family: (per_frame[first][family], per_frame[second][family])
                 for family in FAMILIES
             }
-            if any(metric not in a or metric not in b for a, b in groups.values()):
+            if any(metric not in a or metric not in b for a, b in by_family.values()):
                 continue
-            pairs = {f: (a[metric], b[metric]) for f, (a, b) in groups.items()}
+            pairs = {f: (a[metric], b[metric]) for f, (a, b) in by_family.items()}
             pairs["all"] = tuple(
                 np.mean([pairs[f][side] for f in FAMILIES], axis=0) for side in (0, 1)
             )
             for family, (a, b) in pairs.items():
-                mean, low, high = paired_bootstrap(a, b, resamples, seed)
+                mean, low, high = paired_bootstrap(a, b, resamples, seed, groups=groups)
                 rows.append(
                     {
                         "contrast": name,
                         "metric": metric,
                         "family": family,
+                        "scenes": scenes,
                         "mean": round(mean, 5),
                         "low": round(low, 5),
                         "high": round(high, 5),
@@ -198,8 +220,9 @@ def stability_rows(
     """Flicker of the clean pair, degraded frames, classical, unet_l1 and flow_K."""
     unet, flow = restorers["unet_l1", None], restorers["flow", k]
     classical = classical_restorer(pipeline)
+    mask = static_mask(clean_a, clean_b)
     values = [
-        ("clean", None, flicker(clean_a, clean_b, static_mask(clean_a, clean_b))),
+        ("clean", None, flicker(clean_a, clean_b, mask)),
         ("degraded", None, clip_flicker(identity_restorer(), clean_a, clean_b, family)),
         ("classical", None, clip_flicker(classical, clean_a, clean_b, family)),
         ("unet_l1", None, clip_flicker(unet, clean_a, clean_b, family)),
@@ -211,7 +234,13 @@ def stability_rows(
         ),
     ]
     return [
-        {"method": method, "K": steps, "family": family, "n_pairs": len(clean_a)}
+        {
+            "method": method,
+            "K": steps,
+            "family": family,
+            "n_pairs": len(clean_a),
+            "static_share": round(float(mask.float().mean()), 5),
+        }
         | {"flicker": round(value, 5)}
         for method, steps, value in values
     ]
@@ -305,6 +334,12 @@ def run_chunk(
     out, tag = Path(out_dir), f"N={n} seed={seed}"
     size = SMALL if quick else FULL
     frame_size = int(cache["pool_frames"].shape[-1])
+    cache_id = cache_fingerprint(cache)
+    if detector_info is not None and detector_info.get("cache") != cache_id:
+        raise ValueError(
+            "the detector was trained on another cache: run ir-restore-detector "
+            "again on this cache"
+        )
     settings = {
         "n_train": n,
         "seed": seed,
@@ -322,6 +357,7 @@ def run_chunk(
         "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
         "pool_frames": len(cache["pool_frames"]),
         "frame_size": frame_size,
+        "cache": cache_id,
         "commit": code_version(),
     }
     path = out / "runs" / f"N{n}_s{seed}.json"
@@ -334,7 +370,7 @@ def run_chunk(
 
     test_frames = cache["test_frames"]
     positions = select_indices(len(test_frames), limit or len(test_frames))
-    classical_rows, classical_frames = load_classical(out, positions)
+    classical_rows, classical_frames = load_classical(out, positions, cache_id)
     choice = json.loads((out / "classical_choice.json").read_text())["choice"]
 
     _, frames = draw_training_frames(cache["pool_frames"], n, seed)
@@ -348,7 +384,9 @@ def run_chunk(
     restorers = {("unet_l1", None): unet_restorer(models["regression"])}
     for k in ks:
         restorers["flow", k] = flow_restorer(models["flow"], k)
-    ensure_cost(out, cache, models, choice, settings["base"], ks, device)
+    ensure_cost(
+        out, cache, models, choice, settings["base"], sorted({*COST_KS, *ks}), device
+    )
 
     start = time.perf_counter()
     top = max(ks)
@@ -385,7 +423,12 @@ def run_chunk(
         "settings": settings,
         "device": str(device),
         "rows": [who | row for row in rows],
-        "contrasts": [who | row for row in contrast_rows(per_frame, top)],
+        "contrasts": [
+            who | row
+            for row in contrast_rows(
+                per_frame, top, groups=scenes_of(cache["test_names"][positions])
+            )
+        ],
         "detection": [who | row for row in detection],
         "stability": [who | row for row in flicker_rows],
         "loss": {kind: info[kind]["loss"] for kind in KINDS},

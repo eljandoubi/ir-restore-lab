@@ -7,7 +7,7 @@ from helpers import BrightBox
 
 from ir_restore import cost, run
 from ir_restore.classical import evaluate_classical
-from ir_restore.data import draw_training_frames, load_cache
+from ir_restore.data import cache_fingerprint, draw_training_frames, load_cache
 from ir_restore.degrade import FAMILIES
 from ir_restore.detect import build_detector, save_detector
 from ir_restore.metrics import Lpips
@@ -42,6 +42,10 @@ def chunk(cache, results, models, n=4, seed=0, **kwargs):
     return run_chunk(cache, n, seed, **(options | kwargs))
 
 
+def detector_info(cache):
+    return {"iterations": 2, "cache": cache_fingerprint(cache)}
+
+
 @pytest.fixture(scope="module")
 def full_chunk(cache_path, classical_dir, tmp_path_factory):
     base = tmp_path_factory.mktemp("chunk")
@@ -53,7 +57,7 @@ def full_chunk(cache_path, classical_dir, tmp_path_factory):
         base / "models",
         detector=BrightBox(),
         stability=True,
-        detector_info={"iterations": 2},
+        detector_info=detector_info(load_cache(cache_path)),
     )
     return result, folder
 
@@ -76,7 +80,10 @@ def test_the_chunk_file_holds_the_settings_the_timings_and_the_losses(full_chunk
     assert (settings["base"], settings["batch_size"], settings["crop"]) == (8, 4, 32)
     assert settings["ks"] == [1, 2]
     assert settings["quick"] is True
-    assert settings["detector"] == {"iterations": 2}
+    assert settings["detector"] == {"iterations": 2, "cache": settings["cache"]}
+    # the test cache has two scenes, 19 and 20, and the bootstrap draws whole scenes
+    assert {row["scenes"] for row in result["contrasts"]} == {2}
+    assert all(0 < row["static_share"] <= 1 for row in result["stability"])
     assert "commit" in settings
     assert set(result["loss"]) == {"regression", "flow"}
     assert set(result["seconds"]) == {"train_regression", "train_flow", "evaluate"}
@@ -292,7 +299,11 @@ def test_detection_and_stability_run_only_for_their_own_n(cache_path, tmp_path):
     results = tmp_path / "limited"
     evaluate_classical(cache_path, results, limit=2)
     detector = tmp_path / "detector.pt"
-    save_detector(build_detector(min_size=64), detector, {"min_size": 64})
+    save_detector(
+        build_detector(min_size=64),
+        detector,
+        {"min_size": 64, "cache": load_cache(cache_path)["meta"]["fingerprint"]},
+    )
     code = run_command(
         cache_path,
         results,
@@ -306,6 +317,42 @@ def test_detection_and_stability_run_only_for_their_own_n(cache_path, tmp_path):
     assert four["detection"] == [] and len(four["stability"]) == 30
     assert six["stability"] == [] and len(six["detection"]) == 15
     assert six["settings"]["detector"]["min_size"] == 64
+
+
+def test_a_detector_trained_on_another_cache_is_refused(cache, results, tmp_path):
+    with pytest.raises(ValueError, match="detector was trained on another cache"):
+        chunk(
+            cache,
+            results,
+            tmp_path / "models",
+            detector=BrightBox(),
+            detector_info={"iterations": 2, "cache": "0123456789abcdef"},
+        )
+    assert not (results / "runs").exists()
+
+
+def test_another_cache_gets_its_own_chunk_and_its_own_weights(
+    cache, cache_factory, results, tmp_path, capsys
+):
+    models = tmp_path / "models"
+    first = chunk(cache, results, models)
+    other_path = cache_factory(tmp_path / "other.npz", seed=5)
+    other = load_cache(other_path)
+    assert cache_fingerprint(other) != cache_fingerprint(cache)
+    # the classical files of the first cache are refused for the second one
+    with pytest.raises(ValueError, match="another cache"):
+        chunk(other, results, models)
+    evaluate_classical(other_path, results)
+    capsys.readouterr()
+    second = chunk(other, results, models)
+    text = capsys.readouterr().out
+    # the chunk file and the weights of the first cache are not used again
+    assert "has other settings, running the chunk again" in text
+    assert "reusing" not in text and "skipped" not in text
+    assert second["settings"]["cache"] == cache_fingerprint(other)
+    assert first["settings"]["cache"] == cache_fingerprint(cache)
+    _, meta = load_weights(weights_path(models, 4, 0, "regression"))
+    assert meta["cache"] == cache_fingerprint(other)
 
 
 def test_the_command_says_what_to_run_when_the_classical_files_are_missing(

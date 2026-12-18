@@ -155,7 +155,7 @@ def tiny_cache(tmp_path):
         path,
         val_frames=np.full((6, 32, 32), 128, dtype=np.uint8),
         test_frames=np.full((8, 32, 32), 128, dtype=np.uint8),
-        meta_json=np.array("{}"),
+        meta_json=np.array(json.dumps({"fingerprint": "tiny0000tiny0000"})),
     )
     return path
 
@@ -183,6 +183,9 @@ def test_evaluation_writes_the_choice_the_rows_and_the_frame_scores(
     assert frames["positions"] == list(range(8))
     assert set(frames["frames"]) == set(FAMILIES)
     assert len(frames["frames"]["noise"]["psnr"]) == 8
+    # every file names the cache it was made from
+    table = json.loads((out / "classical_rows.json").read_text())
+    assert choice["cache"] == table["cache"] == frames["cache"] == "tiny0000tiny0000"
 
 
 def test_noise_rows_match_the_stated_noise_level(tiny_cache, tmp_path):

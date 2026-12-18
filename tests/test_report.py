@@ -41,6 +41,8 @@ def test_the_share_follows_the_gap_rule():
     assert share(0.6, 0.5, 0.519) is None
     assert share(0.5, 0.5, 0.52) == 0.0
     assert share(None, 0.5, 0.9) is None
+    # 0.12 - 0.10 is 0.01999999999999999 in floating point, and still a gap of 0.02
+    assert share(0.13, 0.10, 0.12) == pytest.approx(1.5)
 
 
 def test_table_1_gives_mean_and_sd_over_seeds_per_size_and_method(folder):
@@ -63,12 +65,25 @@ def test_table_2_lists_every_family_at_the_chosen_size(folder):
 
 def test_table_3_gives_the_mean_difference_and_the_range_of_the_interval_ends(folder):
     text = tables(folder)
-    expected = "| 100 | flow_8 - unet_l1 | psnr | all | 3 | 1.100 "
+    expected = "| 100 | flow_8 - unet_l1 | psnr | all | 3 | 8 | 1.100 "
     expected += "| 0.500 to 0.700 | 1.500 to 1.700 |"
     assert expected in text
-    assert "| 10 | flow_8 - unet_l1 | psnr | all | 3 | 1.100 |" in text
+    assert "| 10 | flow_8 - unet_l1 | psnr | all | 3 | 8 | 1.100 |" in text
     assert (
-        "| 100 | flow_8 - unet_l1 | psnr | blur | 3 | 1.100 |" in text.split("3b.")[1]
+        "| 100 | flow_8 - unet_l1 | psnr | blur | 3 | 8 | 1.100 |"
+        in text.split("3b.")[1]
+    )
+    assert "draws whole test scenes" in text
+
+
+def test_table_3_says_so_when_a_chunk_recorded_no_scenes(folder):
+    for path in (folder / "runs").glob("N*.json"):
+        run = json.loads(path.read_text())
+        for row in run["contrasts"]:
+            del row["scenes"]
+        path.write_text(json.dumps(run))
+    assert "| 100 | flow_8 - unet_l1 | psnr | all | 3 | not recorded |" in tables(
+        folder
     )
 
 
@@ -161,3 +176,101 @@ def test_the_command_writes_the_file_and_prints_the_same_text(folder, capsys):
 def test_the_command_refuses_a_folder_that_does_not_exist(tmp_path, capsys):
     assert main(["--results", str(tmp_path / "none")]) == 1
     assert "no folder" in capsys.readouterr().out
+
+
+def stamp(folder, cache="aaaa", commit="1111111", detector_cache=None):
+    """Write a cache fingerprint and a commit into every chunk and into the detector."""
+    for path in (folder / "runs").glob("N*.json"):
+        run = json.loads(path.read_text())
+        run["settings"] |= {"cache": cache, "commit": commit}
+        path.write_text(json.dumps(run))
+    detector = json.loads((folder / "detector.json").read_text())
+    detector["settings"] = {"cache": detector_cache or cache}
+    (folder / "detector.json").write_text(json.dumps(detector))
+
+
+def test_chunks_from_one_cache_and_one_version_give_no_note(folder):
+    stamp(folder)
+    assert "Note:" not in tables(folder)
+
+
+def test_a_note_names_the_code_versions_when_chunks_come_from_several(folder):
+    stamp(folder)
+    path = folder / "runs" / "N10_s0.json"
+    run = json.loads(path.read_text())
+    run["settings"]["commit"] = "2222222222"
+    path.write_text(json.dumps(run))
+    assert "Note: chunks were made by 2 code versions: 1111111, 2222222." in tables(
+        folder
+    )
+
+
+def test_a_note_says_when_the_detector_comes_from_another_cache(folder):
+    stamp(folder, detector_cache="bbbb")
+    assert "were not all made from one cache" in tables(folder)
+
+
+def test_a_note_says_when_chunks_come_from_two_caches(folder):
+    stamp(folder)
+    path = folder / "runs" / "N100_s1.json"
+    run = json.loads(path.read_text())
+    run["settings"]["cache"] = "cccc"
+    path.write_text(json.dumps(run))
+    text = tables(folder)
+    assert "were not all made from one cache" in text
+    assert "chunks differ in cache." in text
+
+
+def test_table_4_is_not_built_from_baselines_that_scored_other_frames(folder):
+    detector = json.loads((folder / "detector.json").read_text())
+    detector["clean"]["n_frames"] = 500
+    for row in detector["rows"]:
+        row["n_frames"] = 500
+    (folder / "detector.json").write_text(json.dumps(detector))
+    text = tables(folder).split("## 4.")[1].split("## 5.")[0]
+    assert "not compared: detector.json scored [500] test frames" in text
+    assert "and the chunks scored [8]" in text
+    assert "0.620" not in text
+
+
+def test_table_4_is_not_built_from_another_detector(folder):
+    info = {"loss": {"last": 0.8}, "seconds": 300.0}
+    for path in (folder / "runs").glob("N100_*.json"):
+        run = json.loads(path.read_text())
+        run["settings"]["detector"] = info
+        path.write_text(json.dumps(run))
+    detector = json.loads((folder / "detector.json").read_text())
+    detector["train"] = {"loss": {"last": 0.9}, "seconds": 300.0}
+    (folder / "detector.json").write_text(json.dumps(detector))
+    text = tables(folder).split("## 4.")[1].split("## 5.")[0]
+    assert "not compared: detector.json describes another detector" in text
+    detector["train"] = info
+    (folder / "detector.json").write_text(json.dumps(detector))
+    assert "0.620 ± 0.020" in tables(folder).split("## 4.")[1].split("## 5.")[0]
+
+
+def test_table_5_says_how_much_of_the_frame_is_static_and_what_the_floor_is(folder):
+    text = tables(folder).split("## 5.")[1].split("## 6.")[0]
+    assert "The static pixels are 80% of each frame." in text
+    assert "The clean pair sets the floor of the sensor itself." in text
+    assert "a constant output has no flicker at all" in text
+    for path in (folder / "runs").glob("N100_*.json"):
+        run = json.loads(path.read_text())
+        for row in run["stability"]:
+            del row["static_share"]
+        path.write_text(json.dumps(run))
+    assert "static pixels are" not in tables(folder).split("## 5.")[1]
+
+
+def test_the_cost_caption_follows_the_frame_size_the_file_records(folder):
+    text = tables(folder).split("## 6.")[1]
+    assert "milliseconds per 256 x 256 frame" in text
+    assert "median duration of a call on a batch of 16 frames, divided by 16" in text
+    cost = json.loads((folder / "cost.json").read_text())
+    cost["settings"] |= {"frame_size": 64, "batch": 12}
+    (folder / "cost.json").write_text(json.dumps(cost))
+    text = tables(folder).split("## 6.")[1]
+    assert "milliseconds per 64 x 64 frame" in text and "256 x 256" not in text
+    del cost["settings"]["frame_size"], cost["settings"]["batch"]
+    (folder / "cost.json").write_text(json.dumps(cost))
+    assert "Parameters and milliseconds per frame," in tables(folder)

@@ -14,6 +14,7 @@ from torchvision.models.detection import fasterrcnn_mobilenet_v3_large_fpn
 from ir_restore.classical import classical_restorer
 from ir_restore.data import (
     boxes_of,
+    cache_fingerprint,
     draw_training_frames,
     load_cache,
     select_indices,
@@ -309,12 +310,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         cache = load_cache(args.cache, CACHE_KEYS)
-        choice = json.loads(Path(args.classical_choice).read_text())["choice"]
+        selection = json.loads(Path(args.classical_choice).read_text())
+        choice = selection["choice"]
+        cache_id = cache_fingerprint(cache)
+        if selection.get("cache") != cache_id:
+            raise ValueError(
+                f"{args.classical_choice} was made from another cache: "
+                "run ir-restore-classical again"
+            )
     except FileNotFoundError as error:
         print(
             f"error: {error.filename} not found: run ir-restore-prepare and "
             "ir-restore-classical first"
         )
+        return 1
+    except ValueError as error:
+        print(f"error: {error}")
         return 1
     settings = {
         "train_frames": args.train_frames,
@@ -326,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         "pretrained_backbone": not args.no_pretrained,
         "pool_frames": len(cache["pool_frames"]),
         "frame_size": int(cache["pool_frames"].shape[-1]),
+        "cache": cache_id,
     }
     print(f"device: {args.device}")
     try:

@@ -12,6 +12,7 @@ from ir_restore.run import mean_over_families, method_label
 
 NOT_RUN = "not run"
 NOT_DEFINED = "not defined"
+NOT_RECORDED = "not recorded"
 MIN_GAP = 0.02
 BASELINES = (("degraded", None), ("classical", None))
 LEARNED = (("unet_l1", None), ("flow", 1), ("flow", 2), ("flow", 4), ("flow", 8))
@@ -26,6 +27,7 @@ SETTING_KEYS = (
     "limit_frames",
     "quick",
     "lpips",
+    "cache",
 )
 
 
@@ -97,8 +99,9 @@ def per_run_mean(runs, section: str, field: str, n: int, **match) -> list[float]
     return [value for value in means if value is not None]
 
 
-def settings_note(runs: list[dict]) -> str:
-    """Warnings about chunks made in quick mode or with different settings."""
+def settings_note(results: dict) -> str:
+    """Warnings about chunks made in quick mode, or by other settings or inputs."""
+    runs = results["runs"]
     notes = []
     if any(run["settings"].get("quick") for run in runs):
         notes.append("some chunks were run in quick mode with a tiny U-Net (smoke run)")
@@ -109,6 +112,21 @@ def settings_note(runs: list[dict]) -> str:
     differing = [key for key, values in seen.items() if len(values) > 1]
     if differing:
         notes.append("chunks differ in " + ", ".join(differing))
+    commits = sorted({str(run["settings"].get("commit"))[:7] for run in runs})
+    if len(commits) > 1:
+        notes.append(
+            f"chunks were made by {len(commits)} code versions: " + ", ".join(commits)
+        )
+    caches = {run["settings"].get("cache") for run in runs}
+    if results.get("classical") is not None:
+        caches.add(results["classical"].get("cache"))
+    if results.get("detector") is not None:
+        caches.add(results["detector"].get("settings", {}).get("cache"))
+    if len(caches) > 1:
+        notes.append(
+            "the chunks, the classical rows and the detector were not all made "
+            "from one cache, or one of them records no cache fingerprint"
+        )
     return "\n".join(f"Note: {note}." for note in notes)
 
 
@@ -178,13 +196,15 @@ def contrast_table(runs: list[dict], families: tuple, only_n: int | None = None)
                         continue
                     lows = pick(runs, "contrasts", "low", n, **where)
                     highs = pick(runs, "contrasts", "high", n, **where)
+                    scenes = pick(runs, "contrasts", "scenes", n, **where)
                     rows.append(
                         [str(n), name, metric, family, str(len(means))]
+                        + [span(scenes, 0) if scenes else NOT_RECORDED]
                         + [f"{np.mean(means):.{digits}f}"]
                         + [span(lows, digits), span(highs, digits)]
                     )
-    headers = ["N", "contrast", "metric", "family", "seeds", "mean difference"]
-    headers += ["low end over seeds", "high end over seeds"]
+    headers = ["N", "contrast", "metric", "family", "seeds", "scenes"]
+    headers += ["mean difference", "low end over seeds", "high end over seeds"]
     return table(headers, rows) if rows else NOT_RUN
 
 
@@ -192,7 +212,7 @@ def share(restored, degraded, clean) -> float | None:
     """Share of the lost mAP that a method recovers; None when it is not defined."""
     if restored is None or degraded is None or clean is None:
         return None
-    if clean - degraded < MIN_GAP:
+    if round(clean - degraded, 6) < MIN_GAP:
         return None
     return (restored - degraded) / (clean - degraded)
 
@@ -209,10 +229,38 @@ def number(value: float | None) -> str:
     return NOT_RUN if value is None else f"{value:.3f}"
 
 
+def detector_mismatch(detector: dict, runs: list[dict], n: int) -> str | None:
+    """Why the baseline rows of detector.json cannot sit beside the chunks, or None."""
+    scored = {r["n_frames"] for r in detector["rows"]}
+    scored.add(detector["clean"].get("n_frames"))
+    scored.discard(None)
+    used = {
+        r["n_frames"] for run in runs for r in run["detection"] if r["n_train"] == n
+    }
+    if used and scored != used:
+        return (
+            f"not compared: detector.json scored {sorted(scored)} test frames "
+            f"and the chunks scored {sorted(used)}"
+        )
+    trained = detector.get("train") or {}
+    for run in runs:
+        info = run["settings"].get("detector")
+        if run["detection"] and run["settings"]["n_train"] == n and info and trained:
+            if any(info.get(key) != trained.get(key) for key in ("loss", "seconds")):
+                return (
+                    "not compared: detector.json describes another detector "
+                    "than the one the chunks used"
+                )
+    return None
+
+
 def detection_tables(runs: list[dict], detector: dict | None, n: int) -> str:
     """Table 4: mAP@50 per family, then the share of the lost mAP each one recovers."""
     if detector is None:
         return NOT_RUN
+    mismatch = detector_mismatch(detector, runs, n)
+    if mismatch:
+        return mismatch
     clean = detector["clean"]["map50"]
     found = {(r["method"], r["family"]): r["map50"] for r in detector["rows"]}
     steps = {
@@ -294,6 +342,28 @@ def cost_table(cost: dict | None) -> str:
     return table(["method", "device", "parameters", "ms per frame"], rows)
 
 
+def static_note(runs: list[dict], n: int) -> str:
+    """The share of static pixels of the clip pairs, as a sentence, or an empty text."""
+    share = average(pick(runs, "stability", "static_share", n, method="clean"))
+    if share is None:
+        return ""
+    return f" The static pixels are {share:.0%} of each frame."
+
+
+def cost_caption(cost: dict | None) -> str:
+    """What a cost row measures, with the frame size and batch the file records."""
+    settings = (cost or {}).get("settings", {})
+    size, batch = settings.get("frame_size"), settings.get("batch")
+    frame = f"{size} x {size} frame" if size else "frame"
+    text = f"Parameters and milliseconds per {frame}, on the device of each row."
+    if batch:
+        text += (
+            f" Each time is the median duration of a call on a batch of {batch} "
+            f"frames, divided by {batch}."
+        )
+    return text
+
+
 def build_tables(results: dict, detail_n: int) -> str:
     """All the tables of the study as one markdown text."""
     runs = results["runs"]
@@ -301,7 +371,9 @@ def build_tables(results: dict, detail_n: int) -> str:
     contrasts = (
         "First method minus second, over test frames. A positive PSNR difference or "
         "a negative LPIPS difference favours the first method. The interval ends are "
-        "the range over seeds of the 95 percent bootstrap interval."
+        "the range over seeds of the 95 percent bootstrap interval, which draws whole "
+        "test scenes with replacement. The scenes column counts the scenes drawn "
+        "from, so a small count means a wide and rough interval."
     )
     detection = (
         "mAP@50 of the detector, mean ± sd over seeds for the learned methods. The "
@@ -333,18 +405,21 @@ def build_tables(results: dict, detail_n: int) -> str:
         ),
         (
             f"5. Flicker on static pixels, N = {detail_n}",
-            "Mean absolute difference between the outputs for two consecutive frames. "
-            + spread,
+            "Mean absolute difference between the outputs for two consecutive frames."
+            + static_note(runs, detail_n)
+            + " The clean pair sets the floor of the sensor itself. A method below it "
+            "removes changes that are really there, and a constant output has no "
+            "flicker at all, so read this table next to table 1. " + spread,
             flicker_table(runs, detail_n),
         ),
         (
             "6. Cost",
-            "Parameters and milliseconds per 256 x 256 frame, on the device used.",
+            cost_caption(results["cost"]),
             cost_table(results["cost"]),
         ),
     ]
     parts = ["# Results tables"]
-    note = settings_note(runs)
+    note = settings_note(results)
     if note:
         parts.append(note)
     parts += [f"## {title}\n\n{caption}\n\n{body}" for title, caption, body in sections]

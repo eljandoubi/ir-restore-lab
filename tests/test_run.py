@@ -18,6 +18,7 @@ from ir_restore.run import (
     score_rows,
     stability_rows,
 )
+from ir_restore.stability import static_mask
 
 FLOOR = ("degraded", None)
 
@@ -135,22 +136,32 @@ def test_the_family_all_is_the_mean_of_the_family_rows():
     ]
 
 
-def test_the_classical_files_are_read_for_the_same_test_positions(classical_dir):
-    rows, per_frame = load_classical(classical_dir, np.arange(8))
+def test_the_classical_files_are_read_for_the_same_test_positions(
+    classical_dir, cache_path
+):
+    rows, per_frame = load_classical(
+        classical_dir, np.arange(8), load_cache(cache_path)["meta"]["fingerprint"]
+    )
     assert len(rows) == 10
     assert set(per_frame) == set(FAMILIES)
     assert set(per_frame["noise"]) == {"psnr", "ssim"}
     assert per_frame["noise"]["psnr"].shape == (8,)
 
 
-def test_classical_scores_for_other_test_frames_are_refused(classical_dir):
+def test_classical_scores_for_other_test_frames_are_refused(classical_dir, cache_path):
+    fingerprint = load_cache(cache_path)["meta"]["fingerprint"]
     with pytest.raises(ValueError, match="same --limit-frames"):
-        load_classical(classical_dir, np.arange(4))
+        load_classical(classical_dir, np.arange(4), fingerprint)
+
+
+def test_classical_scores_made_from_another_cache_are_refused(classical_dir):
+    with pytest.raises(ValueError, match="another cache"):
+        load_classical(classical_dir, np.arange(8), "0123456789abcdef")
 
 
 def test_missing_classical_files_are_reported(tmp_path):
     with pytest.raises(FileNotFoundError):
-        load_classical(tmp_path, np.arange(8))
+        load_classical(tmp_path, np.arange(8), "0123456789abcdef")
 
 
 SHIFTS = dict(zip(FAMILIES, (1.0, 2.0, 3.0, 4.0, 5.0), strict=True))
@@ -184,6 +195,26 @@ def test_constant_differences_give_hand_means_and_zero_width_intervals():
     assert table["flow_8 - unet_l1", "lpips", "all"]["mean"] == -0.01
     assert table["unet_l1 - classical", "psnr", "noise"]["mean"] == 2.0
     assert table["unet_l1 - classical", "lpips", "all"]["mean"] == -0.05
+
+
+def test_the_contrasts_resample_scenes_when_they_are_given():
+    per_frame = make_per_frame(n=40)
+    scenes = np.repeat([19, 20], 20)
+    wobble = np.r_[np.full(20, 0.5), np.full(20, 1.5)]
+    for family in FAMILIES:
+        unet = per_frame["unet_l1", None][family]["psnr"]
+        per_frame["flow", 8][family]["psnr"] = unet + wobble
+    by_frame = contrast_rows(per_frame, k=8)
+    by_scene = contrast_rows(per_frame, k=8, groups=scenes)
+    assert {row["scenes"] for row in by_frame} == {None}
+    assert {row["scenes"] for row in by_scene} == {2}
+    pick = {"contrast": "flow_8 - unet_l1", "metric": "psnr", "family": "noise"}
+    frame_row = next(r for r in by_frame if pick.items() <= r.items())
+    scene_row = next(r for r in by_scene if pick.items() <= r.items())
+    assert scene_row["mean"] == frame_row["mean"] == 1.0
+    # with two scenes at 0.5 and 1.5 the interval spans both scenes
+    assert (scene_row["low"], scene_row["high"]) == (0.5, 1.5)
+    assert frame_row["high"] - frame_row["low"] < 0.5
 
 
 def test_the_contrast_is_named_after_the_step_count_it_is_given():
@@ -275,3 +306,21 @@ def test_the_clean_row_is_the_difference_of_the_static_clean_frames():
     )
     assert rows[0]["flicker"] == pytest.approx(0.02, abs=1e-5)
     assert rows[-1]["K"] == 2
+
+
+def test_the_flicker_rows_say_how_much_of_the_frame_is_static():
+    restorers = {("unet_l1", None): constant_restorer, ("flow", 2): constant_restorer}
+    same = torch.full((3, 1, 32, 32), 0.5)
+    rows = stability_rows(same, same, "blur", restorers, "identity", 2)
+    assert {row["static_share"] for row in rows} == {1.0}
+    # the left half is the same in both frames, the right half is black then white
+    clean_a, clean_b = same.clone(), same.clone()
+    clean_a[..., 16:], clean_b[..., 16:] = 0.0, 1.0
+    rows = stability_rows(clean_a, clean_b, "blur", restorers, "identity", 2)
+    shares = {row["static_share"] for row in rows}
+    assert len(shares) == 1
+    share = shares.pop()
+    assert share == pytest.approx(static_mask(clean_a, clean_b).float().mean().item())
+    # the blur of sigma 2 reaches 6 px, so the static part is the first 10 to 13
+    # columns of 32 and none of the right half
+    assert 10 / 32 <= share <= 13 / 32
