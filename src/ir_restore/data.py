@@ -240,6 +240,7 @@ def survey(archive: Archive, **settings) -> dict:
             "test": len(frames["test"]),
             "annotation_files": len(annotations),
         },
+        "planned": {},
         "plan": None,
         "problems": problems,
         "warnings": [],
@@ -247,7 +248,7 @@ def survey(archive: Archive, **settings) -> dict:
     if problems:
         return info
     info["plan"] = plan_splits(frames["train"], frames["test"], **settings)
-    info["counts"].update({name: len(names) for name, names in info["plan"].items()})
+    info["planned"] = {name: len(names) for name, names in info["plan"].items()}
     for name in ("pool", "test"):
         missing = [stem for stem in info["plan"][name] if stem not in annotations]
         if missing:
@@ -316,7 +317,12 @@ def build_cache(
             members = [frames["test"][pair[index]] for pair in plan["clips"]]
             arrays[f"clip_{side}"] = _read_frames(archive, members, size)
         arrays["clip_names"] = np.array(plan["clips"], dtype="U").reshape(-1, 2)
-        meta = {"size": size, "settings": settings, "counts": info["counts"]}
+        meta = {
+            "size": size,
+            "settings": settings,
+            "counts": info["counts"],
+            "planned": info["planned"],
+        }
         arrays["meta_json"] = np.array(json.dumps(meta))
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output, **arrays)
@@ -344,7 +350,7 @@ def _describe(info: dict) -> list[str]:
         f"annotation files: {counts['annotation_files']}",
     ]
     if info["plan"] is not None:
-        planned = ", ".join(f"{name} {counts[name]}" for name in info["plan"])
+        planned = ", ".join(f"{name} {size}" for name, size in info["planned"].items())
         lines.append(f"planned sets: {planned}")
     lines += [f"warning: {text}" for text in info["warnings"]]
     lines += [f"problem: {text}" for text in info["problems"]]

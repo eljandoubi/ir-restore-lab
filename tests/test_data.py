@@ -380,7 +380,8 @@ def test_cache_holds_the_planned_sets(raw_zip, tmp_path):
     assert np.unique(cache["pool_frames"][0]).tolist() == [51]
     assert np.unique(cache["pool_frames"][1]).tolist() == [57]
     assert cache["meta"]["size"] == 32
-    assert cache["meta"]["counts"]["pool"] == 22
+    assert cache["meta"]["planned"]["pool"] == 22
+    assert cache["meta"]["counts"]["test"] == 40
 
 
 def test_cache_holds_no_pickled_objects(raw_zip, tmp_path):
@@ -445,6 +446,18 @@ def test_dry_run_writes_nothing_and_prints_the_counts(raw_zip, tmp_path, capsys)
     assert "annotation files: 170" in text
     assert "pool 22, val 3, test 40, clips 37" in text
     assert "dry run" in text
+
+
+def test_dry_run_keeps_the_archive_test_count_apart_from_the_planned_one(
+    raw_zip, tmp_path, capsys
+):
+    out = tmp_path / "cache.npz"
+    argv = ["--source", str(raw_zip), "--output", str(out), "--dry-run"]
+    assert main([*argv, "--test-count", "16"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "infrared frames: train 130, test 40" in lines
+    planned = next(line for line in lines if line.startswith("planned sets:"))
+    assert "test 16" in planned and "test 40" not in planned
 
 
 def test_missing_infrared_frames_are_reported_with_counts(tmp_path, capsys):
