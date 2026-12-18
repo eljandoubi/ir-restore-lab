@@ -3,7 +3,41 @@ import math
 import pytest
 import torch
 
-from ir_restore.models import UNet, build_model, count_parameters, time_embedding
+from ir_restore.models import (
+    UNet,
+    build_model,
+    count_parameters,
+    euler_sample,
+    flow_loss,
+    flow_loss_from,
+    interpolant,
+    noise_from_seeds,
+    regression_loss,
+    restore_flow,
+    restore_regression,
+    time_embedding,
+)
+
+
+class Constant(torch.nn.Module):
+    def __init__(self, value):
+        super().__init__()
+        self.value = value
+
+    def forward(self, x, t):
+        return torch.full_like(x[:, :1], self.value)
+
+
+class Recorder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.inputs = []
+        self.times = []
+
+    def forward(self, x, t):
+        self.inputs.append(x.clone())
+        self.times.append(t.clone())
+        return torch.zeros_like(x[:, :1])
 
 
 def tiny_unet(in_channels=2):
@@ -73,3 +107,106 @@ def test_time_embedding_hand_values():
 def test_build_model_picks_the_input_channels():
     assert build_model("regression", base=8).stem.in_channels == 1
     assert build_model("flow", base=8).stem.in_channels == 2
+
+
+def test_interpolant_hand_example():
+    x0 = torch.full((2, 1, 2, 2), 2.0)
+    x1 = torch.full((2, 1, 2, 2), 6.0)
+    x_t, velocity = interpolant(x0, x1, torch.tensor([0.25, 1.0]))
+    # (1 - 0.25) * 2 + 0.25 * 6 = 3 and, at t = 1, the target itself
+    assert x_t[0].unique().tolist() == [3.0]
+    assert x_t[1].unique().tolist() == [6.0]
+    assert velocity.unique().tolist() == [4.0]
+
+
+def test_flow_loss_hand_value():
+    degraded = torch.zeros(2, 1, 4, 4)
+    clean = torch.ones(2, 1, 4, 4)
+    x0 = torch.zeros(2, 1, 4, 4)
+    loss = flow_loss_from(Constant(0.5), degraded, clean, x0, torch.tensor([0.3, 0.6]))
+    # the target velocity is 1 - 0 = 1 and the model says 0.5
+    assert loss.item() == pytest.approx(0.25)
+
+
+def test_flow_loss_feeds_the_state_the_condition_and_the_time():
+    model = Recorder()
+    degraded = torch.full((1, 1, 4, 4), 0.7)
+    clean = torch.ones(1, 1, 4, 4)
+    flow_loss_from(
+        model, degraded, clean, torch.zeros(1, 1, 4, 4), torch.tensor([0.25])
+    )
+    state = model.inputs[0]
+    assert state.shape == (1, 2, 4, 4)
+    assert state[:, 0].unique().tolist() == [0.25]
+    assert state[:, 1].unique().tolist() == pytest.approx([0.7])
+    assert model.times[0].tolist() == [0.25]
+
+
+def test_flow_loss_draws_from_the_generator():
+    model = tiny_unet()
+    randomise_output(model)
+    degraded, clean = torch.randn(2, 1, 16, 16), torch.randn(2, 1, 16, 16)
+    first = flow_loss(model, degraded, clean, torch.Generator().manual_seed(1))
+    again = flow_loss(model, degraded, clean, torch.Generator().manual_seed(1))
+    other = flow_loss(model, degraded, clean, torch.Generator().manual_seed(2))
+    assert first.item() == again.item()
+    assert first.item() != other.item()
+
+
+def test_regression_loss_hand_value():
+    degraded = torch.full((2, 1, 4, 4), 0.2)
+    clean = torch.full((2, 1, 4, 4), 0.5)
+    loss = regression_loss(Constant(0.1), degraded, clean)
+    # the output is 0.2 + 0.1 = 0.3 and the error to 0.5 is 0.2
+    assert loss.item() == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("steps", [1, 2, 4, 8])
+def test_euler_with_an_oracle_field_reaches_the_target(steps):
+    gen = torch.Generator().manual_seed(0)
+    x0 = torch.randn((2, 1, 8, 8), generator=gen)
+    x1 = torch.randn((2, 1, 8, 8), generator=gen)
+    times = []
+
+    def oracle(x, t):
+        times.append(t[0].item())
+        return (x1 - x) / (1 - t.view(-1, 1, 1, 1))
+
+    out = euler_sample(oracle, x0, steps)
+    assert torch.allclose(out, x1, atol=1e-4)
+    assert times == pytest.approx([k / steps for k in range(steps)])
+
+
+def test_noise_is_seeded_per_item_and_independent_of_the_batch():
+    together = noise_from_seeds([5, 6, 7], (1, 8, 8))
+    alone = noise_from_seeds([6], (1, 8, 8))
+    assert together.shape == (3, 1, 8, 8)
+    assert torch.equal(together[1], alone[0])
+    assert not torch.equal(together[0], together[1])
+    twin = noise_from_seeds([5, 5], (1, 8, 8))
+    assert torch.equal(twin[0], twin[1])
+
+
+def test_seeded_noise_is_standard_normal():
+    noise = noise_from_seeds(range(64), (1, 32, 32))
+    assert noise.mean().item() == pytest.approx(0.0, abs=0.01)
+    assert noise.std().item() == pytest.approx(1.0, abs=0.02)
+
+
+def test_regression_restores_the_input_before_training():
+    degraded = torch.rand(2, 1, 16, 16) * 2 - 1
+    out = restore_regression(tiny_unet(in_channels=1), degraded)
+    assert torch.equal(out, degraded)
+
+
+def test_flow_restoration_is_seeded_and_in_range():
+    model = tiny_unet()
+    randomise_output(model)
+    degraded = torch.rand(2, 1, 16, 16) * 2 - 1
+    first = restore_flow(model, degraded, [1, 2], steps=2)
+    again = restore_flow(model, degraded, [1, 2], steps=2)
+    other = restore_flow(model, degraded, [3, 4], steps=2)
+    assert first.shape == degraded.shape
+    assert first.abs().max() <= 1
+    assert torch.equal(first, again)
+    assert not torch.allclose(first, other)

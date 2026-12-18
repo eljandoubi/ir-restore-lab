@@ -120,3 +120,81 @@ def build_model(kind: str, base: int = 32) -> UNet:
 def count_parameters(model: nn.Module) -> int:
     """Number of trainable parameters."""
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+def interpolant(
+    x0: torch.Tensor, x1: torch.Tensor, t: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Point (1 - t) x0 + t x1 on the straight path and its velocity x1 - x0."""
+    weight = t.view(-1, 1, 1, 1)
+    return (1 - weight) * x0 + weight * x1, x1 - x0
+
+
+def flow_loss_from(
+    model: nn.Module,
+    degraded: torch.Tensor,
+    clean: torch.Tensor,
+    x0: torch.Tensor,
+    t: torch.Tensor,
+) -> torch.Tensor:
+    """Squared error between the predicted velocity and x1 - x0, frames in [-1, 1]."""
+    x_t, velocity = interpolant(x0, clean, t)
+    predicted = model(torch.cat([x_t, degraded], dim=1), t)
+    return F.mse_loss(predicted.float(), velocity)
+
+
+def flow_loss(
+    model: nn.Module,
+    degraded: torch.Tensor,
+    clean: torch.Tensor,
+    gen: torch.Generator,
+) -> torch.Tensor:
+    """Flow matching loss with the noise x0 and the times t drawn from `gen`."""
+    x0 = torch.randn(clean.shape, generator=gen).to(clean.device)
+    t = torch.rand(clean.shape[0], generator=gen).to(clean.device)
+    return flow_loss_from(model, degraded, clean, x0, t)
+
+
+def regression_loss(
+    model: nn.Module, degraded: torch.Tensor, clean: torch.Tensor
+) -> torch.Tensor:
+    """L1 loss of the residual regressor, output = degraded + network(degraded)."""
+    t = torch.zeros(degraded.shape[0], device=degraded.device)
+    return F.l1_loss((degraded + model(degraded, t)).float(), clean)
+
+
+def euler_sample(velocity, noise: torch.Tensor, steps: int) -> torch.Tensor:
+    """Integrate dx/dt = velocity(x, t) from t = 0 to 1 with `steps` Euler steps."""
+    x = noise
+    step = 1.0 / steps
+    for k in range(steps):
+        t = torch.full((x.shape[0],), k * step, device=x.device)
+        x = x + step * velocity(x, t)
+    return x
+
+
+def noise_from_seeds(seeds, shape: tuple[int, ...], device="cpu") -> torch.Tensor:
+    """Standard normal noise (B, *shape), item i seeded by seeds[i]."""
+    items = [
+        torch.randn(shape, generator=torch.Generator().manual_seed(int(seed)))
+        for seed in seeds
+    ]
+    return torch.stack(items).to(device)
+
+
+def restore_regression(model: nn.Module, degraded: torch.Tensor) -> torch.Tensor:
+    """Frames in [-1, 1] restored by the residual regressor."""
+    t = torch.zeros(degraded.shape[0], device=degraded.device)
+    return (degraded + model(degraded, t)).clamp(-1, 1)
+
+
+def restore_flow(
+    model: nn.Module, degraded: torch.Tensor, seeds, steps: int
+) -> torch.Tensor:
+    """Frames in [-1, 1] sampled with `steps` Euler steps, noise seeded per item."""
+    noise = noise_from_seeds(seeds, tuple(degraded.shape[1:]), degraded.device)
+
+    def velocity(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        return model(torch.cat([x, degraded], dim=1), t)
+
+    return euler_sample(velocity, noise, steps).clamp(-1, 1)
