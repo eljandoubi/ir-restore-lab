@@ -98,13 +98,23 @@ def score_frames(
 
 
 def paired_bootstrap(
-    a, b, n_resamples: int = 1000, seed: int = 0, level: float = 0.95
+    a, b, n_resamples: int = 1000, seed: int = 0, level: float = 0.95, groups=None
 ) -> tuple[float, float, float]:
-    """Mean of a - b over frames and a percentile interval from resampled frames."""
+    """Mean of a - b and a percentile interval over resampled frames or groups."""
     diff = np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)
     rng = np.random.default_rng(seed)
-    picks = rng.integers(0, len(diff), size=(n_resamples, len(diff)))
-    means = diff[picks].mean(axis=1)
+    if groups is None:
+        picks = rng.integers(0, len(diff), size=(n_resamples, len(diff)))
+        means = diff[picks].mean(axis=1)
+    else:
+        # whole groups are drawn with replacement, so frames of one scene stay together
+        labels = np.unique(np.asarray(groups), return_inverse=True)[1].ravel()
+        if len(labels) != len(diff):
+            raise ValueError("groups needs one label for each frame")
+        sums = np.bincount(labels, weights=diff)
+        sizes = np.bincount(labels).astype(np.float64)
+        picks = rng.integers(0, len(sums), size=(n_resamples, len(sums)))
+        means = sums[picks].sum(axis=1) / sizes[picks].sum(axis=1)
     tail = (1 - level) / 2
     low, high = np.quantile(means, [tail, 1 - tail])
     return float(diff.mean()), float(low), float(high)

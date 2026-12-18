@@ -138,3 +138,33 @@ def test_bootstrap_is_seeded():
     b = np.zeros(20)
     assert paired_bootstrap(a, b, seed=1) == paired_bootstrap(a, b, seed=1)
     assert paired_bootstrap(a, b, seed=1) != paired_bootstrap(a, b, seed=2)
+
+
+def test_a_group_bootstrap_draws_whole_scenes():
+    # two scenes with opposite effects: 40 frames look certain, 2 scenes do not
+    a = np.r_[np.full(20, 1.0), np.full(20, -1.0)]
+    groups = np.r_[np.zeros(20), np.ones(20)]
+    mean, low, high = paired_bootstrap(a, np.zeros(40), groups=groups)
+    assert (mean, low, high) == (0.0, -1.0, 1.0)
+    _, frame_low, frame_high = paired_bootstrap(a, np.zeros(40))
+    assert frame_high - frame_low < 0.7
+
+
+def test_a_group_bootstrap_weights_each_scene_by_its_frames():
+    a = np.array([1.0, 1.0, 1.0, 3.0])
+    groups = np.array([5, 5, 5, 9])
+    mean, low, high = paired_bootstrap(a, np.zeros(4), groups=groups)
+    # both scenes: 1.5; scene 5 twice: 1.0; scene 9 twice: 3.0; the labels are free
+    assert (mean, low, high) == (1.5, 1.0, 3.0)
+
+
+def test_a_group_bootstrap_with_one_frame_per_group_is_the_frame_bootstrap():
+    a = np.random.default_rng(0).normal(size=30)
+    plain = paired_bootstrap(a, np.zeros(30), seed=3)
+    grouped = paired_bootstrap(a, np.zeros(30), seed=3, groups=np.arange(30))
+    assert grouped == pytest.approx(plain)
+
+
+def test_a_group_bootstrap_needs_one_label_per_frame():
+    with pytest.raises(ValueError, match="one label"):
+        paired_bootstrap(np.zeros(4), np.zeros(4), groups=[0, 1])
