@@ -1,8 +1,11 @@
 """LLVIP infrared frames and pedestrian boxes: name rules, readers and the cache."""
 
+import argparse
 import io
+import json
 import posixpath
 import re
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Iterable
@@ -197,3 +200,178 @@ def read_frame(data: bytes, size: int = 256) -> np.ndarray:
     frame = torch.from_numpy(grey)[None, None]
     small = F.interpolate(frame, size=(size, size), mode="area")
     return small[0, 0].round().clamp(0, 255).to(torch.uint8).numpy()
+
+
+def survey(archive: Archive, **settings) -> dict:
+    """What the archive holds, the planned sets and the problems that stop a build."""
+    frames = find_frames(archive.names)
+    annotations = find_annotations(archive.names)
+    problems = [
+        f"no infrared {split} frames: expected infrared/{split}/<name>.jpg "
+        f"or {split}/thermal/<name>.jpg"
+        for split in SPLITS
+        if not frames[split]
+    ]
+    if not annotations:
+        problems.append(
+            "no annotation files: expected .xml files under a folder "
+            "whose name contains 'annotation'"
+        )
+    info = {
+        "frames": frames,
+        "annotations": annotations,
+        "counts": {
+            "train": len(frames["train"]),
+            "test": len(frames["test"]),
+            "annotation_files": len(annotations),
+        },
+        "plan": None,
+        "problems": problems,
+        "warnings": [],
+    }
+    if problems:
+        return info
+    info["plan"] = plan_splits(frames["train"], frames["test"], **settings)
+    info["counts"].update({name: len(names) for name, names in info["plan"].items()})
+    for name in ("pool", "test"):
+        missing = [stem for stem in info["plan"][name] if stem not in annotations]
+        if missing:
+            info["warnings"].append(
+                f"{len(missing)} {name} frames have no annotation file and get no boxes"
+            )
+    return info
+
+
+def _read_frames(archive: Archive, members: list[str], size: int) -> np.ndarray:
+    frames = np.empty((len(members), size, size), dtype=np.uint8)
+    for i, member in enumerate(members):
+        try:
+            frames[i] = read_frame(archive.read(member), size)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"cannot read {member}: {error}") from error
+    return frames
+
+
+def _read_boxes(
+    archive: Archive,
+    stems: list[str],
+    split: str,
+    annotations: dict[str, list[str]],
+    size: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    pieces = []
+    for stem in stems:
+        members = annotations.get(stem)
+        if members:
+            boxes, source = read_voc(archive.read(choose_annotation(members, split)))
+            pieces.append(scale_boxes(boxes, source, size))
+        else:
+            pieces.append(np.zeros((0, 4), dtype=np.float32))
+    offsets = np.cumsum([0] + [len(piece) for piece in pieces]).astype(np.int64)
+    return np.concatenate(pieces or [np.zeros((0, 4), np.float32)]), offsets
+
+
+def build_cache(
+    source, output, size: int = 256, dry_run: bool = False, **settings
+) -> dict:
+    """Write the npz cache of resized frames and boxes; returns the survey."""
+    output = Path(output)
+    if output.suffix != ".npz":
+        raise ValueError("the output file must end in .npz")
+    with Archive(source) as archive:
+        info = survey(archive, **settings)
+        if dry_run or info["problems"]:
+            return info
+        frames, annotations, plan = info["frames"], info["annotations"], info["plan"]
+        pool_stems, val_stems, test_stems = plan["pool"], plan["val"], plan["test"]
+        arrays: dict[str, np.ndarray] = {}
+        for name, stems, split in (
+            ("pool", pool_stems, "train"),
+            ("val", val_stems, "train"),
+            ("test", test_stems, "test"),
+        ):
+            members = [frames[split][stem] for stem in stems]
+            arrays[f"{name}_frames"] = _read_frames(archive, members, size)
+            arrays[f"{name}_names"] = np.array(stems, dtype="U")
+            if name != "val":
+                boxes, offsets = _read_boxes(archive, stems, split, annotations, size)
+                arrays[f"{name}_boxes"] = boxes
+                arrays[f"{name}_offsets"] = offsets
+        for side, index in (("a", 0), ("b", 1)):
+            members = [frames["test"][pair[index]] for pair in plan["clips"]]
+            arrays[f"clip_{side}"] = _read_frames(archive, members, size)
+        arrays["clip_names"] = np.array(plan["clips"], dtype="U").reshape(-1, 2)
+        meta = {"size": size, "settings": settings, "counts": info["counts"]}
+        arrays["meta_json"] = np.array(json.dumps(meta))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(output, **arrays)
+    return info
+
+
+def load_cache(path, keys=None) -> dict:
+    """Arrays of a cache file by name (all when keys is None), plus the decoded meta."""
+    with np.load(path, allow_pickle=False) as stored:
+        cache = {key: stored[key] for key in (stored.files if keys is None else keys)}
+        cache["meta"] = json.loads(str(stored["meta_json"]))
+    return cache
+
+
+def boxes_of(cache: dict, split: str, index: int) -> np.ndarray:
+    """Boxes (k, 4) of frame `index` of the "pool" or "test" set."""
+    offsets = cache[f"{split}_offsets"]
+    return cache[f"{split}_boxes"][offsets[index] : offsets[index + 1]]
+
+
+def _describe(info: dict) -> list[str]:
+    counts = info["counts"]
+    lines = [
+        f"infrared frames: train {counts['train']}, test {counts['test']}",
+        f"annotation files: {counts['annotation_files']}",
+    ]
+    if info["plan"] is not None:
+        planned = ", ".join(f"{name} {counts[name]}" for name in info["plan"])
+        lines.append(f"planned sets: {planned}")
+    lines += [f"warning: {text}" for text in info["warnings"]]
+    lines += [f"problem: {text}" for text in info["problems"]]
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command ir-restore-prepare: write the cache or print counts with --dry-run."""
+    parser = argparse.ArgumentParser(
+        prog="ir-restore-prepare",
+        description="Write the npz cache of resized infrared frames and boxes.",
+    )
+    parser.add_argument("--source", required=True, help="zip file or folder")
+    parser.add_argument("--output", default="data/llvip256.npz")
+    parser.add_argument("--size", type=int, default=256)
+    parser.add_argument("--pool-stride", type=int, default=6)
+    parser.add_argument("--val-modulus", type=int, default=60)
+    parser.add_argument("--val-residue", type=int, default=3)
+    parser.add_argument("--test-count", type=int, default=1000)
+    parser.add_argument("--clip-count", type=int, default=300)
+    parser.add_argument("--dry-run", action="store_true", help="print counts only")
+    args = parser.parse_args(argv)
+    settings = {
+        "pool_stride": args.pool_stride,
+        "val_modulus": args.val_modulus,
+        "val_residue": args.val_residue,
+        "test_count": args.test_count,
+        "clip_count": args.clip_count,
+    }
+    try:
+        info = build_cache(
+            args.source, args.output, args.size, dry_run=args.dry_run, **settings
+        )
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print("\n".join(_describe(info)))
+    if info["problems"]:
+        return 1
+    if args.dry_run:
+        print("dry run: nothing written")
+    else:
+        megabytes = Path(args.output).stat().st_size / 1e6
+        print(f"wrote {args.output} ({megabytes:.1f} MB)")
+    return 0

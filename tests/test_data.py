@@ -7,10 +7,14 @@ from PIL import Image
 
 from ir_restore.data import (
     Archive,
+    boxes_of,
+    build_cache,
     choose_annotation,
     clip_pairs,
     find_annotations,
     find_frames,
+    load_cache,
+    main,
     parse_name,
     plan_splits,
     read_frame,
@@ -270,3 +274,200 @@ def test_default_split_sizes_for_twelve_thousand_train_frames():
     assert len(plan["val"]) == 201
     assert len(plan["test"]) == 1000
     assert len(plan["clips"]) == 300
+
+
+SETTINGS = {"test_count": 16, "clip_count": 10}
+
+
+def voc_bytes(frame):
+    boxes = [(8, 6, 24, 30)] + ([(40, 12, 56, 36)] if frame % 3 == 0 else [])
+    objects = "".join(
+        f"<object><name>person</name><bndbox><xmin>{a}</xmin><ymin>{b}</ymin>"
+        f"<xmax>{c}</xmax><ymax>{d}</ymax></bndbox></object>"
+        for a, b, c, d in boxes
+    )
+    size = "<size><width>64</width><height>48</height></size>"
+    return f"<annotation>{size}{objects}</annotation>".encode()
+
+
+def tiny_members(layout, train, test, annotated=True):
+    """Archive members; the grey level of a frame is 10 + frame + 40 * (scene % 5)."""
+    members = {}
+    for split, names in (("train", train), ("test", test)):
+        for name in names:
+            scene, frame = parse_name(name)
+            image = png_bytes(
+                np.full((48, 64), 10 + frame + 40 * (scene % 5), np.uint8)
+            )
+            if layout == "raw":
+                members[f"LLVIP/infrared/{split}/{name}.png"] = image
+                members[f"LLVIP/visible/{split}/{name}.png"] = image
+                annotation = f"LLVIP/Annotations/{name}.xml"
+            else:
+                members[f"llvip/{split}/thermal/{name}.png"] = image
+                members[f"llvip/{split}/rgb/{name}.png"] = image
+                annotation = f"llvip/{split}/annotations/{name}.xml"
+            if annotated:
+                members[annotation] = voc_bytes(frame)
+    return members
+
+
+def write_zip(path, members):
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, content in members.items():
+            archive.writestr(name, content)
+    return path
+
+
+def write_folder(path, members):
+    for name, content in members.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_bytes(content)
+    return path
+
+
+@pytest.fixture
+def raw_zip(tmp_path):
+    train, test = small_splits()
+    return write_zip(tmp_path / "llvip.zip", tiny_members("raw", train, test))
+
+
+def test_cache_holds_the_planned_sets(raw_zip, tmp_path):
+    out = tmp_path / "cache.npz"
+    build_cache(raw_zip, out, size=32, **SETTINGS)
+    cache = load_cache(out)
+    train, test = small_splits()
+    assert cache["pool_frames"].shape == (22, 32, 32)
+    assert cache["val_frames"].shape == (3, 32, 32)
+    assert cache["test_frames"].shape == (16, 32, 32)
+    assert cache["clip_a"].shape == cache["clip_b"].shape == (10, 32, 32)
+    assert all(cache[k].dtype == np.uint8 for k in cache if k.endswith("frames"))
+    assert cache["pool_names"].tolist() == train[::6]
+    assert cache["val_names"].tolist() == [train[3], train[63], train[123]]
+    assert not set(cache["pool_names"]) & set(cache["val_names"])
+    # scene 1 frame 1 is 10 + 1 + 40 and scene 1 frame 7 is 10 + 7 + 40
+    assert np.unique(cache["pool_frames"][0]).tolist() == [51]
+    assert np.unique(cache["pool_frames"][1]).tolist() == [57]
+    assert cache["meta"]["size"] == 32
+    assert cache["meta"]["counts"]["pool"] == 22
+
+
+def test_cache_holds_no_pickled_objects(raw_zip, tmp_path):
+    out = tmp_path / "cache.npz"
+    build_cache(raw_zip, out, size=32, **SETTINGS)
+    with np.load(out, allow_pickle=False) as stored:
+        assert all(stored[key].dtype != object for key in stored.files)
+
+
+def test_boxes_are_rescaled_and_indexed_by_offsets(raw_zip, tmp_path):
+    out = tmp_path / "cache.npz"
+    build_cache(raw_zip, out, size=32, **SETTINGS)
+    cache = load_cache(out)
+    for split in ("pool", "test"):
+        offsets = cache[f"{split}_offsets"]
+        assert offsets[0] == 0 and offsets[-1] == len(cache[f"{split}_boxes"])
+        assert offsets.tolist() == sorted(offsets.tolist())
+        for i, name in enumerate(cache[f"{split}_names"]):
+            # sizes 64 x 48 -> 32 x 32 scale x by 1/2 and y by 2/3
+            expected = [[4, 4, 12, 20]]
+            if parse_name(name)[1] % 3 == 0:
+                expected.append([20, 8, 28, 24])
+            assert boxes_of(cache, split, i).tolist() == expected
+
+
+def test_clip_pairs_in_the_cache_are_consecutive_frames_of_one_scene(raw_zip, tmp_path):
+    out = tmp_path / "cache.npz"
+    build_cache(raw_zip, out, size=32, **SETTINGS)
+    cache = load_cache(out)
+    assert cache["clip_names"].shape == (10, 2)
+    for (first, second), a, b in zip(
+        cache["clip_names"], cache["clip_a"], cache["clip_b"], strict=True
+    ):
+        (scene_a, frame_a), (scene_b, frame_b) = parse_name(first), parse_name(second)
+        assert scene_a == scene_b and frame_b == frame_a + 1
+        # the grey level of these frames grows by one with the frame number
+        assert int(b[0, 0]) == int(a[0, 0]) + 1
+
+
+def test_a_prepared_folder_gives_the_same_cache(raw_zip, tmp_path):
+    train, test = small_splits()
+    folder = write_folder(tmp_path / "prepared", tiny_members("prepared", train, test))
+    build_cache(raw_zip, tmp_path / "raw.npz", size=32, **SETTINGS)
+    build_cache(folder, tmp_path / "prepared.npz", size=32, **SETTINGS)
+    raw, prepared = (
+        load_cache(tmp_path / "raw.npz"),
+        load_cache(tmp_path / "prepared.npz"),
+    )
+    assert raw.keys() == prepared.keys()
+    for key in raw:
+        if key != "meta":
+            assert np.array_equal(raw[key], prepared[key]), key
+
+
+def test_dry_run_writes_nothing_and_prints_the_counts(raw_zip, tmp_path, capsys):
+    out = tmp_path / "cache.npz"
+    code = main(["--source", str(raw_zip), "--output", str(out), "--dry-run"])
+    text = capsys.readouterr().out
+    assert code == 0
+    assert not out.exists()
+    assert "train 130, test 40" in text
+    assert "annotation files: 170" in text
+    assert "pool 22, val 3, test 40, clips 37" in text
+    assert "dry run" in text
+
+
+def test_missing_infrared_frames_are_reported_with_counts(tmp_path, capsys):
+    members = {
+        k: v for k, v in tiny_members("raw", *small_splits()).items() if "visible" in k
+    }
+    zipped = write_zip(tmp_path / "wrong.zip", members)
+    code = main(["--source", str(zipped), "--output", str(tmp_path / "x.npz")])
+    text = capsys.readouterr().out
+    assert code == 1
+    assert "infrared frames: train 0, test 0" in text
+    assert "problem: no infrared train frames" in text
+    assert not (tmp_path / "x.npz").exists()
+
+
+def test_a_source_without_annotation_files_is_a_problem(tmp_path, capsys):
+    members = tiny_members("raw", *small_splits(), annotated=False)
+    code = main(["--source", str(write_zip(tmp_path / "a.zip", members))])
+    assert code == 1
+    assert "problem: no annotation files" in capsys.readouterr().out
+
+
+def test_frames_without_an_annotation_get_no_boxes_and_a_warning(tmp_path):
+    train, test = small_splits()
+    members = tiny_members("raw", train, test)
+    del members[f"LLVIP/Annotations/{train[6]}.xml"]
+    source = write_zip(tmp_path / "gap.zip", members)
+    info = build_cache(source, tmp_path / "cache.npz", size=32, **SETTINGS)
+    assert info["warnings"] == [
+        "1 pool frames have no annotation file and get no boxes"
+    ]
+    cache = load_cache(tmp_path / "cache.npz")
+    assert boxes_of(cache, "pool", 1).shape == (0, 4)
+    assert boxes_of(cache, "pool", 0).shape == (1, 4)
+
+
+def test_the_output_file_must_end_in_npz(raw_zip, tmp_path):
+    with pytest.raises(ValueError, match="npz"):
+        build_cache(raw_zip, tmp_path / "cache.bin", size=32)
+
+
+def test_main_writes_the_cache(raw_zip, tmp_path, capsys):
+    out = tmp_path / "out" / "cache.npz"
+    code = main(
+        ["--source", str(raw_zip), "--output", str(out), "--size", "32"]
+        + ["--test-count", "16", "--clip-count", "10"]
+    )
+    assert code == 0
+    assert out.exists()
+    assert f"wrote {out}" in capsys.readouterr().out
+
+
+def test_load_cache_can_read_selected_arrays_only(raw_zip, tmp_path):
+    out = tmp_path / "cache.npz"
+    build_cache(raw_zip, out, size=32, **SETTINGS)
+    cache = load_cache(out, keys=["val_frames"])
+    assert sorted(cache) == ["meta", "val_frames"]
