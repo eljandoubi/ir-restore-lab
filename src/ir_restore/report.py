@@ -112,10 +112,26 @@ def settings_note(results: dict) -> str:
     differing = [key for key, values in seen.items() if len(values) > 1]
     if differing:
         notes.append("chunks differ in " + ", ".join(differing))
-    commits = sorted({str(run["settings"].get("commit"))[:7] for run in runs})
+    commits = {str(run["settings"].get("commit"))[:7] for run in runs}
+    for run in runs:
+        trained = (run.get("trained_commit") or {}).values()
+        commits |= {str(commit)[:7] for commit in trained if commit}
+    detector_commit = ((results.get("detector") or {}).get("train") or {}).get("commit")
+    if detector_commit:
+        commits.add(str(detector_commit)[:7])
     if len(commits) > 1:
         notes.append(
-            f"chunks were made by {len(commits)} code versions: " + ", ".join(commits)
+            f"the chunks, the weights and the detector come from {len(commits)} "
+            "code versions: " + ", ".join(sorted(commits))
+        )
+    seeds: dict[int, set] = {}
+    for run in runs:
+        seeds.setdefault(run["settings"]["n_train"], set()).add(run["settings"]["seed"])
+    if len({len(found) for found in seeds.values()}) > 1:
+        notes.append(
+            "the training sizes have different numbers of seeds ("
+            + ", ".join(f"N={n}: {len(found)}" for n, found in sorted(seeds.items()))
+            + ")"
         )
     caches = {run["settings"].get("cache") for run in runs}
     if results.get("classical") is not None:

@@ -589,6 +589,23 @@ def test_the_fingerprint_follows_pixels_order_and_names(raw_zip, tmp_path):
     )
 
 
+def test_a_cache_whose_arrays_changed_is_refused(raw_zip, tmp_path):
+    out = tmp_path / "cache.npz"
+    build_cache(raw_zip, out, size=32, **SETTINGS)
+    with np.load(out) as stored:
+        arrays = {key: stored[key] for key in stored.files}
+    arrays["test_frames"] = arrays["test_frames"].copy()
+    arrays["test_frames"][0, 0, 0] ^= 1
+    edited = tmp_path / "edited.npz"
+    np.savez_compressed(edited, **arrays)
+    with pytest.raises(ValueError, match="does not match its fingerprint"):
+        load_cache(edited)
+    # the check also covers the arrays that were not asked for
+    with pytest.raises(ValueError, match="does not match its fingerprint"):
+        load_cache(edited, ["val_frames"])
+    assert load_cache(out, ["val_frames"])["val_frames"].shape == (3, 32, 32)
+
+
 def test_an_old_cache_without_a_fingerprint_is_refused():
     with pytest.raises(ValueError, match="fingerprint"):
         cache_fingerprint({"meta": {}})

@@ -155,6 +155,17 @@ def evaluate_classical(
     return {"choice": choice, "rows": rows}
 
 
+def load_choice(path, cache_id: str) -> dict:
+    """Pipeline of each family from classical_choice.json, made from this cache."""
+    selection = json.loads(Path(path).read_text())
+    if selection.get("cache") != cache_id:
+        raise ValueError(
+            f"{path} was made from another cache: run ir-restore-classical "
+            "again on this cache"
+        )
+    return selection["choice"]
+
+
 def main(argv: list[str] | None = None) -> int:
     """Command ir-restore-classical: choose the filter per family and score it."""
     parser = argparse.ArgumentParser(

@@ -7,6 +7,7 @@ import torch
 from ir_restore.models import UNet
 from ir_restore.records import (
     code_version,
+    environment,
     load_weights,
     loss_summary,
     same_settings,
@@ -88,3 +89,39 @@ def test_code_version_without_a_repository_is_none(tmp_path, monkeypatch):
 def test_the_environment_can_name_the_commit(monkeypatch, tmp_path):
     monkeypatch.setenv("IR_RESTORE_COMMIT", "0123abc")
     assert code_version(tmp_path) == "0123abc"
+
+
+def test_the_environment_names_python_the_libraries_and_the_device(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    found = environment()
+    assert found["python"].count(".") == 2
+    assert set(found["libraries"]) == {
+        "torch",
+        "torchvision",
+        "torchmetrics",
+        "lpips",
+        "faster-coco-eval",
+        "numpy",
+        "scipy",
+        "scikit-image",
+        "pillow",
+    }
+    assert found["libraries"]["torch"] == torch.__version__.split("+")[0]
+    assert "gpu" not in found
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda index: f"card {index}")
+    assert environment()["gpu"] == "card 0"
+
+
+def test_the_environment_leaves_a_missing_library_as_none(monkeypatch):
+    from importlib import metadata
+
+    real = metadata.version
+
+    def version(name):
+        if name == "lpips":
+            raise metadata.PackageNotFoundError(name)
+        return real(name)
+
+    monkeypatch.setattr(metadata, "version", version)
+    assert environment()["libraries"]["lpips"] is None

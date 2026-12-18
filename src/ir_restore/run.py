@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ir_restore.classical import classical_restorer
+from ir_restore.classical import classical_restorer, load_choice
 from ir_restore.cost import cost_settings, measure_cost
 from ir_restore.data import (
     boxes_of,
@@ -27,6 +27,7 @@ from ir_restore.metrics import Lpips, paired_bootstrap, score_frames
 from ir_restore.models import build_model
 from ir_restore.records import (
     code_version,
+    environment,
     load_weights,
     loss_summary,
     same_settings,
@@ -273,6 +274,7 @@ def train_or_load(frames, wanted: dict, path: Path, device, tag: str):
             return model_from(state, meta, device), {
                 "loss": meta["loss"],
                 "seconds": meta["seconds"],
+                "commit": meta.get("commit"),
             }
     torch.manual_seed(wanted["seed"])
     model = build_model(wanted["kind"], wanted["base"])
@@ -291,6 +293,7 @@ def train_or_load(frames, wanted: dict, path: Path, device, tag: str):
     info = {
         "loss": loss_summary(losses),
         "seconds": round(time.perf_counter() - start, 1),
+        "commit": code_version(),
     }
     save_weights(model, path, wanted | info)
     print(
@@ -304,7 +307,8 @@ def ensure_cost(
 ) -> None:
     """Write cost.json the first time, and again when its settings no longer match."""
     clean = to_tensor(cache["test_frames"][:COST_BATCH])
-    wanted = cost_settings(device, clean, base, ks)
+    pipelines = {family: choice[family]["pipeline"] for family in FAMILIES}
+    wanted = cost_settings(device, clean, base, ks, pipelines, cache_fingerprint(cache))
     path = out / "cost.json"
     if path.exists():
         stored = json.loads(path.read_text())["settings"]
@@ -371,7 +375,7 @@ def run_chunk(
     test_frames = cache["test_frames"]
     positions = select_indices(len(test_frames), limit or len(test_frames))
     classical_rows, classical_frames = load_classical(out, positions, cache_id)
-    choice = json.loads((out / "classical_choice.json").read_text())["choice"]
+    choice = load_choice(out / "classical_choice.json", cache_id)
 
     _, frames = draw_training_frames(cache["pool_frames"], n, seed)
     shared = {k: v for k, v in settings.items() if k in TRAINING_KEYS}
@@ -433,6 +437,8 @@ def run_chunk(
         "stability": [who | row for row in flicker_rows],
         "loss": {kind: info[kind]["loss"] for kind in KINDS},
         "seconds": seconds,
+        "trained_commit": {kind: info[kind]["commit"] for kind in KINDS},
+        "environment": environment(),
     }
     write_json(path, result)
     print(f"{tag}: wrote {path}")

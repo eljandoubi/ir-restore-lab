@@ -23,7 +23,7 @@ from ir_restore.figures import (
     step_figure,
 )
 from ir_restore.models import build_model
-from ir_restore.records import save_weights
+from ir_restore.records import load_weights, save_weights
 from ir_restore.report import load_results
 from ir_restore.run import weights_path
 
@@ -130,8 +130,10 @@ def workspace(cache_path, classical_dir, tmp_path):
     out.mkdir()
     shutil.copy(classical_dir / "classical_choice.json", out)
     models = tmp_path / "models"
+    fingerprint = load_cache(cache_path)["meta"]["fingerprint"]
     for kind in ("regression", "flow"):
-        meta = {"kind": kind, "base": 8}
+        meta = {"kind": kind, "base": 8, "cache": fingerprint}
+        meta |= {"n_train": 100, "seed": 0}
         save_weights(build_model(kind, 8), weights_path(models, 100, 0, kind), meta)
     return out, models
 
@@ -173,3 +175,35 @@ def test_without_chunk_files_only_the_grid_is_drawn(cache_path, workspace, capsy
     assert (out / "restoration_grid.png").exists()
     assert not (out / "metrics_vs_steps.png").exists()
     assert "not run, no chunk files" in capsys.readouterr().out
+
+
+def test_a_classical_choice_made_from_another_cache_is_refused(
+    cache_path, workspace, capsys
+):
+    out, models = workspace
+    choice = json.loads((out / "classical_choice.json").read_text())
+    choice["cache"] = "0123456789abcdef"
+    (out / "classical_choice.json").write_text(json.dumps(choice))
+    assert figures(cache_path, out, models) == 1
+    assert "classical_choice.json was made from another cache" in (
+        capsys.readouterr().out
+    )
+    assert not (out / "restoration_grid.png").exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"cache": "0123456789abcdef"}, {"seed": 1}, {"n_train": 10}],
+)
+def test_weights_made_for_another_cache_size_or_seed_are_refused(
+    cache_path, workspace, capsys, change
+):
+    out, models = workspace
+    path = weights_path(models, 100, 0, "flow")
+    _, meta = load_weights(path)
+    save_weights(build_model("flow", 8), path, meta | change)
+    assert figures(cache_path, out, models) == 1
+    text = capsys.readouterr().out
+    assert "was trained for another cache, size or seed" in text
+    assert str(path) in text
+    assert not (out / "restoration_grid.png").exists()

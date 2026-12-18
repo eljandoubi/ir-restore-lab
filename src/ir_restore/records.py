@@ -2,11 +2,40 @@
 
 import json
 import os
+import platform
 import subprocess
+from importlib import metadata
 from pathlib import Path
 
 import numpy as np
 import torch
+
+LIBRARIES = (
+    "torch",
+    "torchvision",
+    "torchmetrics",
+    "lpips",
+    "faster-coco-eval",
+    "numpy",
+    "scipy",
+    "scikit-image",
+    "pillow",
+)
+
+
+def environment() -> dict:
+    """Python and library versions, and the GPU when there is one."""
+    versions = {}
+    for name in LIBRARIES:
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            versions[name] = None
+    found = {"python": platform.python_version(), "libraries": versions}
+    if torch.cuda.is_available():
+        found["gpu"] = torch.cuda.get_device_name(0)
+        found["cuda"] = torch.version.cuda
+    return found
 
 
 def code_version(folder=None) -> str | None:

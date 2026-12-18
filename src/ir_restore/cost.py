@@ -26,9 +26,11 @@ def median_seconds(call, repeats: int = REPEATS, warmup: int = WARMUP) -> float:
     return float(np.median(durations))
 
 
-def cost_settings(device, clean: torch.Tensor, base: int, ks) -> dict:
-    """What a cost file depends on: device, frame size, batch, width and steps."""
-    return {
+def cost_settings(
+    device, clean: torch.Tensor, base: int, ks, pipelines=None, cache=None
+) -> dict:
+    """What a cost file depends on: device, frame size, batch, width, steps, inputs."""
+    settings = {
         "device": str(device),
         "frame_size": int(clean.shape[-1]),
         "batch": len(clean),
@@ -37,6 +39,12 @@ def cost_settings(device, clean: torch.Tensor, base: int, ks) -> dict:
         "repeats": REPEATS,
         "warmup": WARMUP,
     }
+    # the classical rows name a pipeline for each family, chosen on one cache
+    if pipelines is not None:
+        settings["pipelines"] = dict(pipelines)
+    if cache is not None:
+        settings["cache"] = cache
+    return settings
 
 
 def measure_cost(models: dict, choice: dict, clean: torch.Tensor, settings: dict):

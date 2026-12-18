@@ -1,7 +1,6 @@
 """Figures of the study: a grid of restorations, metrics against K and flicker bars."""
 
 import argparse
-import json
 from pathlib import Path
 
 import numpy as np
@@ -9,8 +8,14 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from PIL import Image
 
-from ir_restore.classical import classical_restorer
-from ir_restore.data import boxes_of, load_cache, select_indices, to_tensor
+from ir_restore.classical import classical_restorer, load_choice
+from ir_restore.data import (
+    boxes_of,
+    cache_fingerprint,
+    load_cache,
+    select_indices,
+    to_tensor,
+)
 from ir_restore.degrade import degrade_test_frames, item_seed
 from ir_restore.report import load_results, per_run_mean, pick
 from ir_restore.restore import flow_restorer, unet_restorer
@@ -221,11 +226,22 @@ def main(argv: list[str] | None = None) -> int:
     files = [weights_path(args.models, args.n, args.seed, kind) for kind in kinds]
     choice_file, cache_file = out / "classical_choice.json", Path(args.cache)
     if all(p.exists() for p in [*files, choice_file, cache_file]):
-        cache = load_cache(cache_file, CACHE_KEYS)
-        choice = json.loads(choice_file.read_text())["choice"]
-        models = {
-            k: load_model(p, args.device)[0] for k, p in zip(kinds, files, strict=True)
-        }
+        try:
+            cache = load_cache(cache_file, CACHE_KEYS)
+            cache_id = cache_fingerprint(cache)
+            choice = load_choice(choice_file, cache_id)
+            loaded = [load_model(p, args.device) for p in files]
+            for path, (_, meta) in zip(files, loaded, strict=True):
+                made = (meta.get("cache"), meta.get("n_train"), meta.get("seed"))
+                if made != (cache_id, args.n, args.seed):
+                    raise ValueError(
+                        f"{path} was trained for another cache, size or seed: "
+                        "run ir-restore-run again on this cache"
+                    )
+        except ValueError as error:
+            print(f"error: {error}")
+            return 1
+        models = {k: model for k, (model, _) in zip(kinds, loaded, strict=True)}
         positions = pick_positions(args.frames, len(cache["test_frames"]))
         panels = build_grid(
             cache, choice, models, positions, args.families, args.crop, args.ks

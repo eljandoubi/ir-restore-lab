@@ -74,6 +74,8 @@ def test_the_chunk_file_holds_the_settings_the_timings_and_the_losses(full_chunk
         "stability",
         "loss",
         "seconds",
+        "trained_commit",
+        "environment",
     }
     settings = result["settings"]
     assert (settings["n_train"], settings["seed"], settings["steps"]) == (4, 0, 3)
@@ -353,6 +355,57 @@ def test_another_cache_gets_its_own_chunk_and_its_own_weights(
     assert first["settings"]["cache"] == cache_fingerprint(cache)
     _, meta = load_weights(weights_path(models, 4, 0, "regression"))
     assert meta["cache"] == cache_fingerprint(other)
+
+
+def test_reused_weights_keep_the_commit_that_trained_them(
+    cache, results, tmp_path, monkeypatch
+):
+    models = tmp_path / "models"
+    monkeypatch.setenv("IR_RESTORE_COMMIT", "aaaa111")
+    first = chunk(cache, results, models)
+    assert first["trained_commit"] == {"regression": "aaaa111", "flow": "aaaa111"}
+    assert first["settings"]["commit"] == "aaaa111"
+    monkeypatch.setenv("IR_RESTORE_COMMIT", "bbbb222")
+    again = chunk(cache, results, models, ks=(1,))
+    # the evaluation is new, the weights are not
+    assert again["settings"]["commit"] == "bbbb222"
+    assert again["trained_commit"] == {"regression": "aaaa111", "flow": "aaaa111"}
+    assert load_weights(weights_path(models, 4, 0, "flow"))[1]["commit"] == "aaaa111"
+
+
+def test_the_chunk_records_the_environment(full_chunk):
+    environment = full_chunk[0]["environment"]
+    assert environment["python"].count(".") == 2
+    assert environment["libraries"]["torch"] and environment["libraries"]["numpy"]
+    assert set(environment["libraries"]) >= {"scipy", "torchvision", "lpips"}
+
+
+def test_a_classical_choice_from_another_cache_is_refused(cache, results, tmp_path):
+    path = results / "classical_choice.json"
+    choice = json.loads(path.read_text())
+    choice["cache"] = "0123456789abcdef"
+    path.write_text(json.dumps(choice))
+    with pytest.raises(ValueError, match="classical_choice.json was made from"):
+        chunk(cache, results, tmp_path / "models")
+    assert not (results / "runs").exists()
+
+
+def test_the_cost_file_follows_the_pipelines_and_the_cache(cache, results, tmp_path):
+    models = tmp_path / "models"
+    chunk(cache, results, models)
+    first = json.loads((results / "cost.json").read_text())
+    assert first["settings"]["cache"] == cache_fingerprint(cache)
+    assert set(first["settings"]["pipelines"]) == set(FAMILIES)
+    # a new choice for one family means new classical rows, so the file is made again
+    path = results / "classical_choice.json"
+    choice = json.loads(path.read_text())
+    choice["choice"]["noise"]["pipeline"] = "identity"
+    path.write_text(json.dumps(choice))
+    chunk(cache, results, models, seed=1)
+    second = json.loads((results / "cost.json").read_text())
+    noise = next(r for r in second["rows"] if r.get("family") == "noise")
+    assert noise["pipeline"] == "identity"
+    assert second["settings"]["pipelines"]["noise"] == "identity"
 
 
 def test_the_command_says_what_to_run_when_the_classical_files_are_missing(

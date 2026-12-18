@@ -388,7 +388,7 @@ def test_the_command_trains_scores_and_writes_the_files(
     )
     assert code == 0
     report = json.loads((out / "detector.json").read_text())
-    assert set(report) == {"settings", "train", "clean", "rows"}
+    assert set(report) == {"settings", "train", "clean", "rows", "environment"}
     assert report["settings"]["iterations"] == 2
     assert report["settings"]["score_threshold"] == 0.05
     assert report["settings"]["frame_size"] == 32
@@ -397,6 +397,9 @@ def test_the_command_trains_scores_and_writes_the_files(
     assert len(report["rows"]) == 10
     assert report["clean"]["n_frames"] == 2
     assert set(report["train"]["loss"]) == {"first", "last", "mean_last_100"}
+    # the weights and the report name the code that trained the detector
+    assert report["train"]["commit"] == load_detector(model)[1]["commit"]
+    assert report["environment"]["libraries"]["torch"]
     assert load_detector(model)[1]["min_size"] == 64
     assert "clean mAP@50" in capsys.readouterr().out
 

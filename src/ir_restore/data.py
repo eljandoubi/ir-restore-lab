@@ -411,6 +411,20 @@ def load_cache(path, keys=None) -> dict:
     with np.load(path, allow_pickle=False) as stored:
         cache = {key: stored[key] for key in (stored.files if keys is None else keys)}
         cache["meta"] = json.loads(str(stored["meta_json"]))
+        recorded = cache["meta"].get("fingerprint")
+        if recorded:
+            # the digest covers every array, so the ones that were not asked for
+            # are read here and then dropped
+            arrays = {
+                key: cache[key] if key in cache else stored[key]
+                for key in stored.files
+                if key != "meta_json"
+            }
+            if fingerprint(arrays) != recorded:
+                raise ValueError(
+                    f"{path} does not match its fingerprint: "
+                    "write it again with ir-restore-prepare"
+                )
     return cache
 
 

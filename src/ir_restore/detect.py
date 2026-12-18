@@ -1,7 +1,6 @@
 """A small pedestrian detector, used as a measuring instrument for restored frames."""
 
 import argparse
-import json
 import time
 from pathlib import Path
 
@@ -11,7 +10,7 @@ from torch import nn
 from torchmetrics.detection import MeanAveragePrecision
 from torchvision.models.detection import fasterrcnn_mobilenet_v3_large_fpn
 
-from ir_restore.classical import classical_restorer
+from ir_restore.classical import classical_restorer, load_choice
 from ir_restore.data import (
     boxes_of,
     cache_fingerprint,
@@ -23,6 +22,7 @@ from ir_restore.data import (
 from ir_restore.degrade import FAMILIES, degrade_test_frames
 from ir_restore.records import (
     code_version,
+    environment,
     load_weights,
     loss_summary,
     same_settings,
@@ -258,7 +258,11 @@ def prepare_detector(
         if same_settings({key: meta.get(key) for key in settings}, settings):
             print(f"reusing {path}, trained with the same settings")
             detector, meta = load_detector(path, device)
-            return detector, {"loss": meta["loss"], "seconds": meta["seconds"]}
+            return detector, {
+                "loss": meta["loss"],
+                "seconds": meta["seconds"],
+                "commit": meta.get("commit"),
+            }
     positions, frames = draw_training_frames(
         cache["pool_frames"], settings["train_frames"], settings["seed"]
     )
@@ -279,6 +283,7 @@ def prepare_detector(
     info = {
         "loss": loss_summary(losses),
         "seconds": round(time.perf_counter() - start, 1),
+        "commit": code_version(),
     }
     save_detector(model, path, settings | info)
     print(f"trained in {info['seconds']} s, loss {info['loss']}")
@@ -310,14 +315,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         cache = load_cache(args.cache, CACHE_KEYS)
-        selection = json.loads(Path(args.classical_choice).read_text())
-        choice = selection["choice"]
         cache_id = cache_fingerprint(cache)
-        if selection.get("cache") != cache_id:
-            raise ValueError(
-                f"{args.classical_choice} was made from another cache: "
-                "run ir-restore-classical again"
-            )
+        choice = load_choice(args.classical_choice, cache_id)
     except FileNotFoundError as error:
         print(
             f"error: {error.filename} not found: run ir-restore-prepare and "
@@ -358,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
         "train": train_info,
         "clean": scored["clean"],
         "rows": scored["rows"],
+        "environment": environment(),
     }
     write_json(Path(args.out) / "detector.json", report)
     print(f"clean mAP@50 {scored['clean']['map50']}, wrote {args.out}/detector.json")

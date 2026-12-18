@@ -200,9 +200,32 @@ def test_a_note_names_the_code_versions_when_chunks_come_from_several(folder):
     run = json.loads(path.read_text())
     run["settings"]["commit"] = "2222222222"
     path.write_text(json.dumps(run))
-    assert "Note: chunks were made by 2 code versions: 1111111, 2222222." in tables(
-        folder
-    )
+    text = tables(folder)
+    assert (
+        "Note: the chunks, the weights and the detector come from 2 code "
+        "versions: 1111111, 2222222."
+    ) in text
+
+
+def test_reused_weights_and_the_detector_add_their_own_commits_to_the_note(folder):
+    stamp(folder)
+    path = folder / "runs" / "N100_s2.json"
+    run = json.loads(path.read_text())
+    run["trained_commit"] = {"regression": "3333333333", "flow": "1111111"}
+    path.write_text(json.dumps(run))
+    detector = json.loads((folder / "detector.json").read_text())
+    detector["train"] = {"commit": "4444444444"}
+    (folder / "detector.json").write_text(json.dumps(detector))
+    assert "come from 3 code versions: 1111111, 3333333, 4444444." in tables(folder)
+
+
+def test_a_note_says_when_the_sizes_have_different_numbers_of_seeds(folder):
+    (folder / "runs" / "N10_s1.json").unlink()
+    (folder / "runs" / "N10_s2.json").unlink()
+    text = tables(folder)
+    assert "Note: the training sizes have different numbers of seeds" in text
+    assert "(N=10: 1, N=100: 3)" in text
+    assert "| 10 | unet_l1 | 1 |" in text
 
 
 def test_a_note_says_when_the_detector_comes_from_another_cache(folder):
