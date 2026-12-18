@@ -6,6 +6,7 @@ from torch import nn
 from torchmetrics.detection import MeanAveragePrecision
 from torchvision.models.detection import fasterrcnn_mobilenet_v3_large_fpn
 
+from ir_restore.records import load_weights, save_weights
 from ir_restore.train import cosine_factor
 
 SCORE_THRESHOLD = 0.05
@@ -159,3 +160,23 @@ def map50(
     meter = MeanAP50()
     meter.add(detect(detector, frames, device, batch_size), boxes)
     return meter.compute()
+
+
+def save_detector(model: nn.Module, path, meta: dict) -> None:
+    """Write the weights and the settings (`min_size` at least) of a detector."""
+    save_weights(model, path, {"score_threshold": SCORE_THRESHOLD} | meta)
+
+
+def load_detector(path, device="cpu") -> tuple[nn.Module, dict]:
+    """Detector in eval mode on `device`, and the settings stored with its weights."""
+    state, meta = load_weights(path)
+    model = build_detector(pretrained_backbone=False, min_size=meta["min_size"])
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    # a backbone with frozen batch norm keeps no batch counters in its state
+    absent = [key for key in missing if not key.endswith("num_batches_tracked")]
+    if absent or unexpected:
+        raise ValueError(
+            f"{path} does not hold this detector: missing {absent[:3]}, "
+            f"unexpected {list(unexpected)[:3]}"
+        )
+    return model.to(device).eval(), meta

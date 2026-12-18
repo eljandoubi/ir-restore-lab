@@ -1,7 +1,10 @@
+import copy
+
 import numpy as np
 import pytest
 import torch
 from torch import nn
+from torchvision.ops.misc import FrozenBatchNorm2d
 
 from ir_restore import detect
 from ir_restore.detect import (
@@ -9,7 +12,9 @@ from ir_restore.detect import (
     build_detector,
     detection_batch,
     flip_boxes,
+    load_detector,
     map50,
+    save_detector,
     to_target,
     train_detector,
 )
@@ -265,3 +270,62 @@ def test_map50_of_the_untrained_detector_runs_and_stays_in_range():
     scores = map50(build_detector(min_size=64), frames, boxes)
     assert 0.0 <= scores["map50"] <= 1.0
     assert 0.0 <= scores["recall"] <= 1.0
+
+
+def freeze_batch_norm(module):
+    for name, child in module.named_children():
+        if isinstance(child, nn.BatchNorm2d):
+            frozen = FrozenBatchNorm2d(child.num_features)
+            for key in ("weight", "bias", "running_mean", "running_var"):
+                getattr(frozen, key).copy_(getattr(child, key).detach())
+            setattr(module, name, frozen)
+        else:
+            freeze_batch_norm(child)
+
+
+def test_a_saved_detector_predicts_the_same_boxes_after_loading(tmp_path):
+    model = build_detector(min_size=64).eval()
+    frames, _ = box_frames(n=2)
+    save_detector(model, tmp_path / "models" / "d.pt", {"min_size": 64, "seed": 7})
+    loaded, meta = load_detector(tmp_path / "models" / "d.pt")
+    assert meta == {"score_threshold": 0.05, "min_size": 64, "seed": 7}
+    assert not loaded.training
+    for a, b in zip(
+        run_detector(model, frames), run_detector(loaded, frames), strict=True
+    ):
+        assert torch.equal(a["boxes"], b["boxes"])
+        assert torch.equal(a["scores"], b["scores"])
+
+
+def test_weights_with_a_frozen_batch_norm_backbone_load_into_the_detector(tmp_path):
+    torch.manual_seed(0)
+    source = build_detector(min_size=64)
+    for layer in source.modules():
+        if isinstance(layer, nn.BatchNorm2d):
+            layer.weight.data.uniform_(0.5, 1.5)
+            layer.bias.data.uniform_(-0.5, 0.5)
+            layer.running_mean.uniform_(-1, 1)
+            layer.running_var.uniform_(0.5, 2)
+    frozen = copy.deepcopy(source)
+    freeze_batch_norm(frozen)
+    frozen.eval()
+    assert not any(k.endswith("num_batches_tracked") for k in frozen.state_dict())
+    save_detector(frozen, tmp_path / "frozen.pt", {"min_size": 64})
+    loaded, _ = load_detector(tmp_path / "frozen.pt")
+    image = torch.rand(1, 3, 64, 64)
+    with torch.no_grad():
+        expected, got = frozen.backbone(image), loaded.backbone(image)
+    for key in expected:
+        assert torch.allclose(got[key], expected[key], atol=1e-4)
+
+
+@pytest.mark.parametrize("damage", ["missing", "unexpected"])
+def test_a_file_that_is_not_this_detector_is_refused(tmp_path, damage):
+    state = build_detector(min_size=64).state_dict()
+    if damage == "missing":
+        del state["roi_heads.box_predictor.cls_score.weight"]
+    else:
+        state["extra.weight"] = torch.zeros(1)
+    torch.save({"state_dict": state, "meta": {"min_size": 64}}, tmp_path / "x.pt")
+    with pytest.raises(ValueError, match="does not hold"):
+        load_detector(tmp_path / "x.pt")
