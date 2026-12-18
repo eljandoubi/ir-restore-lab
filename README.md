@@ -10,14 +10,14 @@ The frames and the pedestrian boxes come from LLVIP [5], a visible and infrared 
 
 `ir-restore-prepare` reads the archive, as a zip file or as a folder, and writes one npz cache with every frame resized to 256 x 256 by area averaging, one channel, uint8. Boxes come from the Pascal VOC files and are rescaled to the resized frame. Four sets are cut from the sorted names:
 
-- pool: every sixth training frame (about 2,000 frames), with boxes. The restorers draw their N training frames from it, with a seeded draw without replacement for each pair of N and seed.
+- pool: every sixth training frame (about 2,000 frames), with boxes. The restorers draw their N training frames from it with `numpy.random.default_rng(seed).choice(len(pool), N, replace=False)`, and the detector draws its 1,000 frames the same way with seed 0.
 - validation: training frames at sorted positions 3 modulo 60 (about 200 frames), disjoint from the pool. The classical filters are chosen on it.
 - test: 1,000 evenly spaced test frames, with boxes.
 - clips: 300 evenly spaced pairs of test frames of one scene whose frame numbers differ by one, taken from all sorted test names.
 
 The dataset paper's comparison table says that one frame was selected per second, but it does not clearly say that this holds for LLVIP. The time between the two frames of a pair was therefore not verified: the pairs are consecutive frame numbers of a fixed camera.
 
-LLVIP is released for non-commercial research. This repository does not store the dataset: the cache is written under `data/`, which git ignores. The few small figure crops kept in `results/` are the only LLVIP pixels in the repository. The dataset terms apply to anyone who reruns the code.
+LLVIP is released for non-commercial research. This repository does not store the dataset: the cache is written under `data/`, which git ignores. `ir-restore-figures` puts small crops of a few test frames into one figure in `results/`, and those crops are the only LLVIP pixels the repository may hold. The dataset terms apply to anyone who reruns the code.
 
 ## Degradations
 
@@ -38,7 +38,7 @@ A test frame of family f and index j always gets the same degradation, from a ge
 - `degraded`: the degraded frame itself, the floor.
 - `classical`: a bank of 15 pipelines. They are the identity; Gaussian filters with sigma 0.7, 1.0 and 1.5; median filters of size 3 and 5; total variation denoising (Chambolle) with weight 0.05, 0.1 and 0.2; column destriping; destriping followed by total variation 0.1; unsharp masks of amount 0.5, 1.0 and 1.5 over a Gaussian blur of sigma 1.0; and total variation 0.05 followed by an unsharp mask of amount 1.0. Destriping subtracts the high-pass part of the per-column median profile, which is the profile minus its Gaussian smoothing with sigma 16 columns. For each family the pipeline with the best mean PSNR on the validation frames, degraded at the test severity, is applied to the test frames, and the choice is written to a JSON file. This baseline knows the family. The learned models do not.
 - `unet_l1`: the U-Net as a residual regressor, output = degraded + network(degraded), trained with an L1 loss on frames scaled to [-1, 1].
-- `flow_K`: the same U-Net with two input channels (the noisy state and the degraded frame) and a time input, trained with the flow matching loss and sampled with K Euler steps, K = 1, 2, 4 and 8. One training gives all four. The starting noise comes from a generator seeded per family and frame, so a frame always gets the same output.
+- `flow_K`: the same U-Net with two input channels (the noisy state and the degraded frame) and a time input, trained with the flow matching loss and sampled with K Euler steps, K = 1, 2, 4 and 8. One training gives all four. The starting noise comes from a generator seeded by a fixed function of the family and of the position of the frame in the test set, so a frame always gets the same output.
 
 Both learned models use the same backbone class, the same number of optimizer steps, the same batch, the same crops and the same degradation sampler. The U-Net has base width 32, multipliers 1, 2 and 4, two residual blocks per level and one in the middle, GroupNorm with 8 groups, SiLU, and a sinusoidal time embedding that goes through an MLP and sets a scale and shift in every block. Upsampling is nearest neighbour followed by a convolution. The last convolution starts at zero. The flow model has 2,809,825 parameters and the regressor 2,809,537, one input channel less.
 
@@ -46,11 +46,11 @@ Training uses random 128 x 128 crops with random horizontal flips, batch 16, 3,0
 
 ## Judges
 
-**Image metrics** are computed per test frame and averaged. PSNR is on [0, 1] and capped at 100 dB for identical frames. SSIM uses a Gaussian window of 11 x 11 with sigma 1.5, K1 0.01 and K2 0.03 on the valid region; it is written in torch and checked against scikit-image in the tests. LPIPS [6] uses the AlexNet variant of the `lpips` package, with the single channel repeated to three and scaled to [-1, 1]. Differences between methods get a paired bootstrap interval over test frames, with 1,000 seeded resamples.
+**Image metrics** are computed per test frame and averaged. PSNR is on [0, 1] and capped at 100 dB for identical frames. SSIM uses a Gaussian window of 11 x 11 with sigma 1.5, K1 0.01 and K2 0.03 on the valid region; it is written in torch and checked against scikit-image in the tests. LPIPS [6] uses the AlexNet variant of the `lpips` package, with the single channel repeated to three and scaled to [-1, 1]. Two differences get a paired bootstrap interval over test frames, with 1,000 seeded resamples: `flow_8` minus `unet_l1`, and `unet_l1` minus `classical`, on PSNR and LPIPS, for each family and for all families together. For all families together, the five family scores of a frame are averaged first, and then frames are resampled. The per-frame classical scores come from `classical_frames.json`, which `ir-restore-classical` writes.
 
-**Detection.** A Faster R-CNN with a MobileNetV3-Large FPN backbone, one class, trained on 1,000 clean pool frames, scores every condition by mAP@50 on the test frames. The share of the lost mAP that a method recovers is (restored - degraded) / (clean - degraded), and it is not defined when clean minus degraded is below 0.02.
+**Detection.** A Faster R-CNN with a MobileNetV3-Large FPN backbone from torchvision and one pedestrian class is the measuring instrument. It starts from ImageNet backbone weights and trains on 1,000 clean pool frames for 1,500 iterations with batch 16. The optimizer is SGD with momentum 0.9, weight decay 4e-5 and learning rate 0.02, with a linear warm-up over the first 100 iterations and cosine decay. Random horizontal flips mirror the boxes too. The model rescales the 256 x 256 frames to 384 pixels on the short side, for training and for scoring alike. It runs in eval mode and keeps the detections with a score above 0.05 under every condition. mAP@50 comes from torchmetrics with the `faster_coco_eval` backend, and recall at IoU 0.5 is kept next to it. `ir-restore-detector` scores the clean test frames, the degraded frames of each family and the classical output of each family. `ir-restore-run` scores the output of `unet_l1`, of the smallest K and of the largest K, for the chunks selected by `--detect-n` (100 by default). The share of the lost mAP that a method recovers is (restored - degraded) / (clean - degraded), and it is not defined when clean minus degraded is below 0.02.
 
-**Stability.** On the clip pairs, the static mask comes from the clean frames only: both are blurred with a Gaussian of sigma 2 and a pixel is static when the blurred values differ by less than 0.03. The flicker of a set of outputs is the mean absolute difference between the output for frame b and the output for frame a over the static pixels. The two frames of a pair are degraded independently, as they would be in a real stream, and for flow sampling the noise is either independent or shared between them. This measures stability on static pixels of a fixed camera. It is not a video model.
+**Stability.** On the clip pairs, the static mask comes from the clean frames only: both are blurred with a Gaussian of sigma 2 and a pixel is static when the blurred values differ by less than 0.03. The flicker of a set of outputs is the mean absolute difference between the output for frame b and the output for frame a over the static pixels. Both frames of a pair are degraded independently, as they would be in a real stream, and for flow sampling the noise is either independent or shared between them. The conditions are the clean pair, which is the floor set by the sensor itself, the degraded frames, the classical output, `unet_l1`, and the largest K (8 by default) with independent noise and with the same noise on both frames. `ir-restore-run` measures them for the chunks selected by `--stability-n` (100 by default). This measures stability on static pixels of a fixed camera. It is not a video model.
 
 ## What is in the repo
 
@@ -62,9 +62,19 @@ src/ir_restore/
   models.py      U-Net, flow matching loss, Euler sampler, regression loss
   train.py       training loop for both models
   restore.py     restorers that share one call signature
-  data.py        archive reading, boxes, clip pairs, cache, ir-restore-prepare
+  data.py        archive reading, boxes, clip pairs, cache, training draw, ir-restore-prepare
   stability.py   static mask and flicker
+  detect.py      Faster R-CNN, mAP@50, ir-restore-detector
+  run.py         one chunk per N and seed, ir-restore-run
+  cost.py        parameters and milliseconds per frame
+  report.py      the tables, ir-restore-report
+  figures.py     the figures, ir-restore-figures
+  records.py     weights files with their settings, loss summaries, code version
+scripts/
+  run_all.sh     the whole study, or a quick run on a CPU
+  smoke_data.py  small synthetic archive in the layout of LLVIP
 tests/           one file per module, synthetic frames, no download
+                 test_smoke.py runs every command in turn on a small synthetic archive
 .github/workflows/ci.yml   ruff and pytest on Python 3.11 and 3.12
 ```
 
@@ -76,17 +86,39 @@ pip install -e ".[dev]"
 pytest -q
 ```
 
-The tests use small synthetic frames and need no download. With the LLVIP archive on disk:
+The tests use small synthetic frames and need no download. They include a run of every command on a small synthetic archive.
+
+**Smoke run on a CPU.** This checks that the commands work together, on a synthetic archive of 64 x 64 frames:
+
+```
+scripts/run_all.sh --quick
+```
+
+It writes the archive with `scripts/smoke_data.py`, uses a tiny U-Net and a few training steps, and keeps its files in `data/`, `results_quick/` and `models_quick/`. The numbers it produces are not results.
+
+**Full run.** With the LLVIP archive on disk, `scripts/run_all.sh --source path/to/LLVIP.zip` runs the last six commands below in this order. The first one only shows what the archive holds, and the script does not run it.
 
 ```
 ir-restore-prepare --source path/to/LLVIP.zip --dry-run
 ir-restore-prepare --source path/to/LLVIP.zip --output data/llvip256.npz
 ir-restore-classical --cache data/llvip256.npz --out results
+ir-restore-detector --cache data/llvip256.npz --classical-choice results/classical_choice.json --out results --model models/detector.pt --iterations 1500
+ir-restore-run --cache data/llvip256.npz --out results --ns 10 100 1000 --seeds 0 1 2 --steps 3000 --ks 1 2 4 8 --detector models/detector.pt --model-dir models
+ir-restore-report --results results
+ir-restore-figures --cache data/llvip256.npz --models models --out results
 ```
 
 `--source` takes the zip file or a folder, in the original layout (`infrared/<split>/*.jpg` and a folder whose name contains `annotation`) or as `<split>/thermal` next to `<split>/annotations`. `--dry-run` prints what was found and the planned set sizes, and writes nothing. When frames or annotation files are missing, the command prints the counts it found and exits with status 1.
 
-`ir-restore-classical` writes `classical_choice.json` (the chosen pipeline per family and the validation PSNR of every pipeline), `classical_rows.json` (mean PSNR, SSIM and LPIPS of the degraded frames and of the classical output) and `classical_frames.json` (per-frame scores for the paired bootstrap). `--limit 50` scores 50 evenly spaced test frames, and `--no-lpips` skips LPIPS. The AlexNet weights for LPIPS are downloaded by torchvision on first use.
+`ir-restore-classical` writes `classical_choice.json` (the chosen pipeline per family and the validation PSNR of every pipeline), `classical_rows.json` (mean PSNR, SSIM and LPIPS of the degraded frames and of the classical output) and `classical_frames.json` (per-frame scores for the paired bootstrap). `--limit-frames 50` scores 50 evenly spaced test frames (`--limit` is the same option), and `--no-lpips` skips LPIPS. The AlexNet weights for LPIPS are downloaded by torchvision on first use.
+
+`ir-restore-detector` writes `detector.json`, which holds the settings, the loss summary of the training, the clean mAP@50 and recall, and one row per family for the degraded frames and for the classical output. The weights go to the file named by `--model`, outside `results/`. The ImageNet backbone weights are downloaded by torchvision on first use, and `--no-pretrained` skips them. `--train-frames` sets how many clean frames are drawn from the pool (1,000 by default) and `--limit-frames` scores fewer test frames. A weights file that was trained with the same settings is loaded instead of trained again.
+
+`ir-restore-run` runs one chunk for each pair of N and seed. It prints the device, then one line per phase with its time. A chunk draws the N training frames, trains the regression U-Net and the flow model on them with the same seed and steps, and scores both on the test frames. Its file `results/runs/N{N}_s{seed}.json` is written as soon as the chunk ends. It holds the settings and the code version, the rows, the bootstrap contrasts, the detection and flicker rows for the chunks that have them, the loss summary of each model, and the seconds spent training and evaluating. A row has the keys `n_train`, `seed`, `method`, `K`, `family`, `n_frames`, `psnr`, `ssim` and `lpips` (only when LPIPS is computed), and the family `all` is the mean over the five families. The degraded and classical rows are copied from `classical_rows.json`, so `ir-restore-classical` has to run first with the same `--limit-frames`. The weights go to `--model-dir`, outside `results/`. A chunk whose file exists with the same settings is skipped, and weights trained with the same settings are reused, so a stopped run resumes at the first unfinished chunk. The first chunk that runs also writes `cost.json`, with the parameter count and the milliseconds per 256 x 256 frame of each method on the device used. `--limit-frames` scores fewer test frames and clip pairs, `--no-lpips` skips LPIPS, `--quick` uses a tiny U-Net, and `--device` overrides the default, which is cuda when torch sees a GPU. On a machine without a git checkout, set the environment variable `IR_RESTORE_COMMIT` to the commit hash, so that the files record the code version.
+
+`ir-restore-report` reads `results/runs/*.json`, `classical_rows.json`, `detector.json` and `cost.json`, writes `results/tables.md` and prints it. The tables are the image metrics by training size and method, the same per family at one size, the paired bootstrap contrasts, detection with the share of the lost mAP that is recovered, flicker, and cost. A piece that was not run is written as `not run`. `--detail-n` (100 by default) is the training size of the per-family, detection and flicker tables. Chunks made in quick mode, or with settings that differ from each other, are flagged at the top.
+
+`ir-restore-figures` writes three PNG files to `results/`, each under 300 KB: `restoration_grid.png`, `metrics_vs_steps.png` and `flicker.png`. The grid shows two test frames in two families as crops around the first pedestrian box: the degraded frame, the classical output, `unet_l1`, two values of K and the clean frame. It is drawn from the stored weights of the chunk given by `--n` and `--seed` (100 and 0 by default), so it needs `--models` and `--cache`. `--families`, `--frames`, `--crop` and `--ks` change what it shows. The other two figures need only the chunk files: PSNR and LPIPS against K with one curve for each N and dashed lines for `unet_l1`, and the flicker of each method.
 
 ## Method notes
 

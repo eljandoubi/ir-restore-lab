@@ -155,7 +155,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--cache", default="data/llvip256.npz")
     parser.add_argument("--out", default="results")
-    parser.add_argument("--limit", type=int, help="score this many test frames")
+    parser.add_argument(
+        "--limit",
+        "--limit-frames",
+        dest="limit",
+        type=int,
+        help="score this many test frames",
+    )
     parser.add_argument("--no-lpips", action="store_true", help="skip LPIPS")
     parser.add_argument("--device", default="cpu", help="device of the LPIPS network")
     args = parser.parse_args(argv)

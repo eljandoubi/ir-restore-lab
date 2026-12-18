@@ -224,6 +224,18 @@ def test_main_prints_the_choice_per_family(tiny_cache, tmp_path, capsys):
     assert (out / "classical_rows.json").exists()
 
 
+@pytest.mark.parametrize("option", ["--limit", "--limit-frames"])
+def test_both_names_of_the_limit_option_score_fewer_frames(
+    tiny_cache, tmp_path, option
+):
+    out = tmp_path / "results"
+    args = ["--cache", str(tiny_cache), "--out", str(out), "--no-lpips", option, "4"]
+    assert main(args) == 0
+    frames = json.loads((out / "classical_frames.json").read_text())
+    # np.linspace(0, 7, 4) rounded
+    assert frames["positions"] == [0, 2, 5, 7]
+
+
 def test_main_without_a_cache_says_what_to_run(tmp_path, capsys):
     code = main(["--cache", str(tmp_path / "none.npz"), "--no-lpips"])
     assert code == 1

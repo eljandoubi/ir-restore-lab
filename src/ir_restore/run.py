@@ -415,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--stability-n", type=int, default=100, help="N with flicker")
     parser.add_argument("--model-dir", default="models")
-    parser.add_argument("--limit-frames", type=int, help="score this many test frames")
+    parser.add_argument("--limit-frames", type=int, help="test frames and clip pairs")
     parser.add_argument("--no-lpips", action="store_true", help="skip LPIPS")
     parser.add_argument(
         "--quick", action="store_true", help="tiny U-Net for a smoke run"
