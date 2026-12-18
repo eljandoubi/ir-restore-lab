@@ -9,6 +9,9 @@ from ir_restore.degrade import degrade_training_batch
 from ir_restore.models import build_model, flow_loss, regression_loss
 
 KINDS = ("regression", "flow")
+# Seed offset of the generator that draws the flow noise and times. The crops and
+# the degradations come from another generator, so both kinds see the same batches.
+NOISE_SEED_OFFSET = 1_000_003
 
 
 def default_device() -> str:
@@ -56,6 +59,7 @@ def train(
     device = torch.device(device)
     torch.manual_seed(seed)
     gen = torch.Generator().manual_seed(seed)
+    noise_gen = torch.Generator().manual_seed(seed + NOISE_SEED_OFFSET)
     model = (build_model(kind) if model is None else model).to(device)
     frames = torch.as_tensor(np.asarray(frames)).to(device)
 
@@ -76,7 +80,7 @@ def train(
             if kind == "regression":
                 loss = regression_loss(model, degraded, clean)
             else:
-                loss = flow_loss(model, degraded, clean, gen)
+                loss = flow_loss(model, degraded, clean, noise_gen)
         optimizer.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)

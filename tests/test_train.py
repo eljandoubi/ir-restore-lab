@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import torch
 
+import ir_restore.train as train_module
 from ir_restore.models import UNet
 from ir_restore.train import cosine_factor, default_device, make_batch, train
 
@@ -92,6 +93,42 @@ def test_same_seed_gives_the_same_weights():
         not torch.allclose(a, b)
         for a, b in zip(first.parameters(), other.parameters(), strict=True)
     )
+
+
+def test_both_kinds_train_on_the_same_crops_and_degradations(monkeypatch):
+    seen = {"regression": [], "flow": []}
+
+    def recording(kind, real):
+        def spy(model, degraded, clean, *rest):
+            seen[kind].append((degraded.clone(), clean.clone()))
+            return real(model, degraded, clean, *rest)
+
+        return spy
+
+    monkeypatch.setattr(
+        "ir_restore.train.regression_loss",
+        recording("regression", train_module.regression_loss),
+    )
+    monkeypatch.setattr(
+        "ir_restore.train.flow_loss", recording("flow", train_module.flow_loss)
+    )
+    for kind, channels in (("regression", 1), ("flow", 2)):
+        train(
+            kind,
+            toy_frames(),
+            steps=5,
+            batch_size=4,
+            crop=16,
+            seed=3,
+            model=UNet(in_channels=channels, base=8),
+        )
+    assert len(seen["regression"]) == len(seen["flow"]) == 5
+    for (deg_a, clean_a), (deg_b, clean_b) in zip(
+        seen["regression"], seen["flow"], strict=True
+    ):
+        assert torch.equal(deg_a, deg_b) and torch.equal(clean_a, clean_b)
+    # the batches are not the same at every step
+    assert not torch.equal(seen["flow"][0][1], seen["flow"][1][1])
 
 
 def test_training_returns_a_model_in_eval_mode():
