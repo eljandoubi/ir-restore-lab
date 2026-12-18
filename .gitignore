@@ -4,6 +4,10 @@ __pycache__/
 .ruff_cache/
 .coverage
 data/
+models/
+models_quick/
+results_quick/
+*.partial
 *.pt
 *.pth
 *.ckpt
