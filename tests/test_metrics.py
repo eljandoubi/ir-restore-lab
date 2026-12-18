@@ -1,8 +1,9 @@
+import numpy as np
 import pytest
 import torch
 from skimage.metrics import structural_similarity
 
-from ir_restore.metrics import psnr, ssim
+from ir_restore.metrics import Lpips, paired_bootstrap, psnr, score_frames, ssim
 
 
 def smooth_frames(n=2, size=48, seed=0):
@@ -67,3 +68,73 @@ def test_ssim_falls_as_the_noise_grows():
     mild = (x + 0.05 * noise).clamp(0, 1)
     strong = (x + 0.2 * noise).clamp(0, 1)
     assert ssim(x, strong).item() < ssim(x, mild).item() < 1.0
+
+
+def test_lpips_is_built_on_first_use():
+    metric = Lpips(pretrained_backbone=False)
+    assert metric._net is None
+    x = smooth_frames(n=2, size=64)
+    metric(x, x)
+    assert metric._net is not None
+
+
+def test_lpips_shape_and_range():
+    metric = Lpips(pretrained_backbone=False)
+    x, y = smooth_frames(n=3, size=64, seed=1), smooth_frames(n=3, size=64, seed=2)
+    distance = metric(x, y)
+    assert distance.shape == (3,)
+    assert (distance >= 0).all()
+    assert (distance > 0).all()
+
+
+def test_lpips_of_identical_frames_is_zero():
+    metric = Lpips(pretrained_backbone=False)
+    x = smooth_frames(n=2, size=64)
+    assert metric(x, x).tolist() == [0.0, 0.0]
+
+
+def test_lpips_loads_the_learned_linear_weights():
+    metric = Lpips(pretrained_backbone=False)
+    x = smooth_frames(n=1, size=64)
+    metric(x, x)
+    # the learned weights are non-negative, a random initialisation is not
+    assert metric._net.lins[0].model[1].weight.min() >= 0
+
+
+def test_score_frames_has_one_value_per_frame():
+    clean = smooth_frames(n=5, size=48)
+    restored = clean + 0.1
+    scores = score_frames(clean, restored, batch_size=2)
+    assert set(scores) == {"psnr", "ssim"}
+    assert scores["psnr"] == pytest.approx(np.full(5, 20.0), abs=1e-3)
+    assert (scores["ssim"] < 1.0).all()
+
+
+def test_score_frames_adds_lpips_on_request():
+    clean = smooth_frames(n=3, size=64)
+    scores = score_frames(clean, clean, Lpips(pretrained_backbone=False))
+    assert scores["lpips"].shape == (3,)
+    assert scores["lpips"] == pytest.approx(np.zeros(3))
+
+
+def test_bootstrap_of_a_constant_difference_has_zero_width():
+    gen = np.random.default_rng(0)
+    b = gen.normal(size=50)
+    mean, low, high = paired_bootstrap(b + 0.3, b)
+    assert (mean, low, high) == pytest.approx((0.3, 0.3, 0.3))
+
+
+def test_bootstrap_interval_matches_the_standard_error():
+    diff = np.tile([1.0, -1.0], 50)
+    mean, low, high = paired_bootstrap(diff, np.zeros(100))
+    assert mean == 0.0
+    assert low < 0 < high
+    # the standard error is 1 / sqrt(100) = 0.1, so 95 percent is about 0.39 wide
+    assert high - low == pytest.approx(0.39, abs=0.06)
+
+
+def test_bootstrap_is_seeded():
+    a = np.arange(20.0)
+    b = np.zeros(20)
+    assert paired_bootstrap(a, b, seed=1) == paired_bootstrap(a, b, seed=1)
+    assert paired_bootstrap(a, b, seed=1) != paired_bootstrap(a, b, seed=2)

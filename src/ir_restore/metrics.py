@@ -1,5 +1,9 @@
-"""Image metrics on frames in [0, 1]."""
+"""Image metrics on frames in [0, 1], and a paired bootstrap over frames."""
 
+import warnings
+from pathlib import Path
+
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -34,3 +38,73 @@ def ssim(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     numerator = (2 * mean_x * mean_y + SSIM_C1) * (2 * covariance + SSIM_C2)
     denominator = (mean_x**2 + mean_y**2 + SSIM_C1) * (var_x + var_y + SSIM_C2)
     return (numerator / denominator).flatten(1).mean(dim=1)
+
+
+class Lpips:
+    """LPIPS (AlexNet) between single-channel frames in [0, 1], built on first use."""
+
+    def __init__(self, device="cpu", pretrained_backbone: bool = True):
+        self.device = device
+        self.pretrained_backbone = pretrained_backbone
+        self._net = None
+
+    def _build(self):
+        import lpips
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            net = lpips.LPIPS(
+                net="alex",
+                pretrained=False,
+                pnet_rand=not self.pretrained_backbone,
+                verbose=False,
+            )
+        weights = Path(lpips.__file__).parent / "weights" / "v0.1" / "alex.pth"
+        # A 6 KB file of linear-layer tensors in the legacy format, which
+        # torch.load refuses with weights_only=True.
+        state = torch.load(weights, map_location="cpu", weights_only=False)
+        if net.load_state_dict(state, strict=False).unexpected_keys:
+            raise RuntimeError(f"unexpected tensors in {weights}")
+        return net.to(self.device).eval()
+
+    @torch.no_grad()
+    def __call__(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """LPIPS of every frame of two (B, 1, H, W) batches."""
+        if self._net is None:
+            self._net = self._build()
+        a = pred.to(self.device).repeat(1, 3, 1, 1) * 2 - 1
+        b = target.to(self.device).repeat(1, 3, 1, 1) * 2 - 1
+        return self._net(a, b).flatten().cpu()
+
+
+def score_frames(
+    clean: torch.Tensor,
+    restored: torch.Tensor,
+    lpips: Lpips | None = None,
+    batch_size: int = 50,
+) -> dict[str, np.ndarray]:
+    """Per-frame PSNR and SSIM, and LPIPS when `lpips` is given."""
+    scores: dict[str, list[torch.Tensor]] = {"psnr": [], "ssim": []}
+    if lpips is not None:
+        scores["lpips"] = []
+    for start in range(0, len(clean), batch_size):
+        reference = clean[start : start + batch_size]
+        output = restored[start : start + batch_size]
+        scores["psnr"].append(psnr(output, reference))
+        scores["ssim"].append(ssim(output, reference))
+        if lpips is not None:
+            scores["lpips"].append(lpips(output, reference))
+    return {name: torch.cat(parts).numpy() for name, parts in scores.items()}
+
+
+def paired_bootstrap(
+    a, b, n_resamples: int = 1000, seed: int = 0, level: float = 0.95
+) -> tuple[float, float, float]:
+    """Mean of a - b over frames and a percentile interval from resampled frames."""
+    diff = np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    picks = rng.integers(0, len(diff), size=(n_resamples, len(diff)))
+    means = diff[picks].mean(axis=1)
+    tail = (1 - level) / 2
+    low, high = np.quantile(means, [tail, 1 - tail])
+    return float(diff.mean()), float(low), float(high)
