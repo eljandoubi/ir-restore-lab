@@ -52,7 +52,15 @@ def test_item_seed_values():
     assert item_seed("noise", 0) == 0
     assert item_seed("stripe", 5, "noise") == (1_000_003 + 5) * 8 + 1
     assert item_seed("mixed", 2, "clip_noise_b") == (4 * 1_000_003 + 2) * 8 + 5
-    streams = ("degrade", "noise", "clip_a", "clip_b", "clip_noise_a", "clip_noise_b")
+    streams = (
+        "degrade",
+        "noise",
+        "clip_a",
+        "clip_b",
+        "clip_noise_a",
+        "clip_noise_b",
+        "val",
+    )
     seeds = {item_seed(f, i, s) for f in FAMILIES for i in range(3) for s in streams}
     assert len(seeds) == len(FAMILIES) * 3 * len(streams)
 

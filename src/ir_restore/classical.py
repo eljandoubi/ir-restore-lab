@@ -1,14 +1,20 @@
 """Classical restoration filters, collected in a bank, and a per-family choice."""
 
+import argparse
+import json
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 
 import numpy as np
 import torch
 from scipy import ndimage
 from skimage.restoration import denoise_tv_chambolle
 
-from ir_restore.metrics import psnr
+from ir_restore.data import load_cache, select_indices, to_tensor
+from ir_restore.degrade import FAMILIES, TEST_SEVERITY, degrade_test_frames
+from ir_restore.metrics import Lpips, psnr, score_frames
+from ir_restore.restore import restore_frames
 
 Pipeline = Callable[[np.ndarray], np.ndarray]
 
@@ -77,3 +83,92 @@ def classical_restorer(name: str, bank: dict[str, Pipeline] | None = None):
         return torch.from_numpy(apply_pipeline(pipeline, frames)).unsqueeze(1)
 
     return restore
+
+
+def evaluate_classical(
+    cache_path,
+    out_dir,
+    limit: int | None = None,
+    lpips: Lpips | None = None,
+    chunk: int = 100,
+) -> dict:
+    """Pick a pipeline per family on validation frames and score it on test frames."""
+    cache = load_cache(cache_path, ["val_frames", "test_frames"])
+    val = to_tensor(cache["val_frames"])
+    test_frames = cache["test_frames"]
+    positions = select_indices(len(test_frames), limit or len(test_frames))
+    choice, rows, per_frame = {}, [], {}
+    for family in FAMILIES:
+        degraded_val = degrade_test_frames(val, family, stream="val")
+        name, val_scores = select_pipeline(
+            degraded_val[:, 0].numpy(), val[:, 0].numpy()
+        )
+        choice[family] = {
+            "pipeline": name,
+            "val_psnr": {key: round(value, 4) for key, value in val_scores.items()},
+        }
+        restorer = classical_restorer(name)
+        parts = {"degraded": [], "classical": []}
+        for start in range(0, len(positions), chunk):
+            index = positions[start : start + chunk]
+            clean = to_tensor(test_frames[index])
+            degraded = degrade_test_frames(clean, family, indices=index)
+            restored = restore_frames(restorer, degraded, [0] * len(index))
+            parts["degraded"].append(score_frames(clean, degraded, lpips))
+            parts["classical"].append(score_frames(clean, restored, lpips))
+        for method, chunks in parts.items():
+            scores = {m: np.concatenate([c[m] for c in chunks]) for m in chunks[0]}
+            means = {m: round(float(v.mean()), 5) for m, v in scores.items()}
+            rows.append(
+                {"method": method, "K": None, "family": family}
+                | {"n_frames": len(positions)}
+                | means
+            )
+            if method == "classical":
+                per_frame[family] = {
+                    m: np.round(v, 4).tolist() for m, v in scores.items()
+                }
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    selection = {
+        "severity": TEST_SEVERITY,
+        "validation_frames": len(val),
+        "choice": choice,
+    }
+    (out / "classical_choice.json").write_text(json.dumps(selection, indent=1))
+    table = {"n_frames": len(positions), "rows": rows}
+    (out / "classical_rows.json").write_text(json.dumps(table, indent=1))
+    frames = {"positions": positions.tolist(), "frames": per_frame}
+    (out / "classical_frames.json").write_text(
+        json.dumps(frames, separators=(",", ":"))
+    )
+    return {"choice": choice, "rows": rows}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command ir-restore-classical: choose the filter per family and score it."""
+    parser = argparse.ArgumentParser(
+        prog="ir-restore-classical",
+        description="Choose a classical filter per degradation family on validation "
+        "frames and score it on test frames.",
+    )
+    parser.add_argument("--cache", default="data/llvip256.npz")
+    parser.add_argument("--out", default="results")
+    parser.add_argument("--limit", type=int, help="score this many test frames")
+    parser.add_argument("--no-lpips", action="store_true", help="skip LPIPS")
+    parser.add_argument("--device", default="cpu", help="device of the LPIPS network")
+    args = parser.parse_args(argv)
+    lpips = None if args.no_lpips else Lpips(device=args.device)
+    try:
+        result = evaluate_classical(args.cache, args.out, args.limit, lpips)
+    except FileNotFoundError:
+        print(f"error: no cache at {args.cache}, run ir-restore-prepare first")
+        return 1
+    for family, entry in result["choice"].items():
+        print(f"{family}: {entry['pipeline']}")
+    print(
+        f"wrote classical_choice.json, classical_rows.json and "
+        f"classical_frames.json to {args.out}"
+    )
+    return 0

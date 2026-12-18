@@ -3,6 +3,7 @@ import zipfile
 
 import numpy as np
 import pytest
+import torch
 from PIL import Image
 
 from ir_restore.data import (
@@ -21,6 +22,7 @@ from ir_restore.data import (
     read_voc,
     scale_boxes,
     select_indices,
+    to_tensor,
 )
 
 VOC = b"""<annotation>
@@ -464,6 +466,14 @@ def test_main_writes_the_cache(raw_zip, tmp_path, capsys):
     assert code == 0
     assert out.exists()
     assert f"wrote {out}" in capsys.readouterr().out
+
+
+def test_to_tensor_gives_a_float_batch_in_the_unit_range():
+    frames = np.array([[[0, 51], [102, 255]]], dtype=np.uint8)
+    batch = to_tensor(frames)
+    assert batch.shape == (1, 1, 2, 2)
+    assert batch.dtype == torch.float32
+    assert batch[0, 0].flatten().tolist() == pytest.approx([0.0, 0.2, 0.4, 1.0])
 
 
 def test_load_cache_can_read_selected_arrays_only(raw_zip, tmp_path):

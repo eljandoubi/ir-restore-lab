@@ -13,6 +13,7 @@ STREAMS = {
     "clip_b": 3,
     "clip_noise_a": 4,
     "clip_noise_b": 5,
+    "val": 6,
 }
 
 TEST_SEVERITY = {

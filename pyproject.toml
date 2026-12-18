@@ -24,6 +24,7 @@ dev = ["pytest", "ruff"]
 
 [project.scripts]
 ir-restore-prepare = "ir_restore.data:main"
+ir-restore-classical = "ir_restore.classical:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

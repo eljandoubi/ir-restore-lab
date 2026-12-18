@@ -202,6 +202,11 @@ def read_frame(data: bytes, size: int = 256) -> np.ndarray:
     return small[0, 0].round().clamp(0, 255).to(torch.uint8).numpy()
 
 
+def to_tensor(frames: np.ndarray) -> torch.Tensor:
+    """uint8 frames (n, H, W) as a float32 batch (n, 1, H, W) in [0, 1]."""
+    return torch.from_numpy(frames).float().div(255).unsqueeze(1)
+
+
 def survey(archive: Archive, **settings) -> dict:
     """What the archive holds, the planned sets and the problems that stop a build."""
     frames = find_frames(archive.names)

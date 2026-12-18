@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -7,9 +9,13 @@ from ir_restore.classical import (
     apply_pipeline,
     classical_restorer,
     destripe,
+    evaluate_classical,
+    main,
     select_pipeline,
     unsharp,
 )
+from ir_restore.degrade import FAMILIES
+from ir_restore.metrics import Lpips
 
 NAMES = [
     "identity",
@@ -140,3 +146,85 @@ def test_classical_restorer_returns_a_frame_batch_in_range():
     out = restore(degraded, [0, 1, 2])
     assert out.shape == degraded.shape
     assert out.min() >= 0 and out.max() <= 1
+
+
+@pytest.fixture
+def tiny_cache(tmp_path):
+    path = tmp_path / "cache.npz"
+    np.savez_compressed(
+        path,
+        val_frames=np.full((6, 32, 32), 128, dtype=np.uint8),
+        test_frames=np.full((8, 32, 32), 128, dtype=np.uint8),
+        meta_json=np.array("{}"),
+    )
+    return path
+
+
+def test_evaluation_writes_the_choice_the_rows_and_the_frame_scores(
+    tiny_cache, tmp_path
+):
+    out = tmp_path / "results"
+    evaluate_classical(tiny_cache, out)
+    choice = json.loads((out / "classical_choice.json").read_text())
+    assert choice["validation_frames"] == 6
+    assert choice["severity"]["noise"] == {"sigma": 0.08}
+    for family in FAMILIES:
+        entry = choice["choice"][family]
+        assert entry["pipeline"] in BANK
+        assert list(entry["val_psnr"]) == list(BANK)
+        assert entry["val_psnr"][entry["pipeline"]] == max(entry["val_psnr"].values())
+    rows = json.loads((out / "classical_rows.json").read_text())["rows"]
+    assert [(r["method"], r["family"]) for r in rows] == [
+        (method, family) for family in FAMILIES for method in ("degraded", "classical")
+    ]
+    assert all(r["K"] is None and r["n_frames"] == 8 for r in rows)
+    assert all(set(r) >= {"psnr", "ssim"} and "lpips" not in r for r in rows)
+    frames = json.loads((out / "classical_frames.json").read_text())
+    assert frames["positions"] == list(range(8))
+    assert set(frames["frames"]) == set(FAMILIES)
+    assert len(frames["frames"]["noise"]["psnr"]) == 8
+
+
+def test_noise_rows_match_the_stated_noise_level(tiny_cache, tmp_path):
+    result = evaluate_classical(tiny_cache, tmp_path / "results")
+    noise = {r["method"]: r["psnr"] for r in result["rows"] if r["family"] == "noise"}
+    # sigma 0.08 on a flat frame gives 10 * log10(1 / 0.08^2) = 21.94 dB
+    assert noise["degraded"] == pytest.approx(21.94, abs=0.3)
+    assert noise["classical"] > noise["degraded"] + 5
+
+
+def test_limit_scores_evenly_spaced_test_frames(tiny_cache, tmp_path):
+    out = tmp_path / "results"
+    evaluate_classical(tiny_cache, out, limit=4)
+    frames = json.loads((out / "classical_frames.json").read_text())
+    # np.linspace(0, 7, 4) rounded
+    assert frames["positions"] == [0, 2, 5, 7]
+    assert len(frames["frames"]["blur"]["psnr"]) == 4
+
+
+def test_chunk_size_does_not_change_the_rows(tiny_cache, tmp_path):
+    one = evaluate_classical(tiny_cache, tmp_path / "a", chunk=3)["rows"]
+    two = evaluate_classical(tiny_cache, tmp_path / "b", chunk=100)["rows"]
+    assert [r["psnr"] for r in one] == pytest.approx([r["psnr"] for r in two])
+
+
+def test_lpips_is_added_when_a_metric_is_given(tiny_cache, tmp_path):
+    lpips = Lpips(pretrained_backbone=False)
+    result = evaluate_classical(tiny_cache, tmp_path / "results", lpips=lpips)
+    assert all("lpips" in r for r in result["rows"])
+
+
+def test_main_prints_the_choice_per_family(tiny_cache, tmp_path, capsys):
+    out = tmp_path / "results"
+    code = main(["--cache", str(tiny_cache), "--out", str(out), "--no-lpips"])
+    text = capsys.readouterr().out
+    assert code == 0
+    for family in FAMILIES:
+        assert f"{family}: " in text
+    assert (out / "classical_rows.json").exists()
+
+
+def test_main_without_a_cache_says_what_to_run(tmp_path, capsys):
+    code = main(["--cache", str(tmp_path / "none.npz"), "--no-lpips"])
+    assert code == 1
+    assert "ir-restore-prepare" in capsys.readouterr().out
