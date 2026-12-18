@@ -1,6 +1,7 @@
 """LLVIP infrared frames and pedestrian boxes: name rules, readers and the cache."""
 
 import argparse
+import hashlib
 import io
 import json
 import posixpath
@@ -44,6 +45,12 @@ def parse_name(stem: str) -> tuple[int, int] | None:
     """Scene (first two digits) and frame number (last four) of a six-digit name."""
     match = _FRAME_NAME.fullmatch(stem)
     return (int(match[1]), int(match[2])) if match else None
+
+
+def scenes_of(names: Iterable[str]) -> list[int] | None:
+    """Scene of each name, or None when a name does not have six digits."""
+    parsed = [parse_name(str(name)) for name in names]
+    return None if any(item is None for item in parsed) else [s for s, _ in parsed]
 
 
 def clip_pairs(names: Iterable[str]) -> list[tuple[str, str]]:
@@ -217,7 +224,7 @@ def to_tensor(frames: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(frames).float().div(255).unsqueeze(1)
 
 
-def survey(archive: Archive, **settings) -> dict:
+def survey(archive: Archive, allow_missing: bool = False, **settings) -> dict:
     """What the archive holds, the planned sets and the problems that stop a build."""
     frames = find_frames(archive.names)
     annotations = find_annotations(archive.names)
@@ -231,6 +238,12 @@ def survey(archive: Archive, **settings) -> dict:
         problems.append(
             "no annotation files: expected .xml files under a folder "
             "whose name contains 'annotation'"
+        )
+    shared = sorted(set(frames["train"]) & set(frames["test"]))
+    if shared:
+        problems.append(
+            f"{len(shared)} frame names are in both train and test, "
+            f"for example {shared[0]}"
         )
     info = {
         "frames": frames,
@@ -249,11 +262,27 @@ def survey(archive: Archive, **settings) -> dict:
         return info
     info["plan"] = plan_splits(frames["train"], frames["test"], **settings)
     info["planned"] = {name: len(names) for name, names in info["plan"].items()}
+    scenes = {
+        split: {scene for scene, _ in filter(None, map(parse_name, frames[split]))}
+        for split in SPLITS
+    }
+    if scenes["train"] & scenes["test"]:
+        both = ", ".join(f"{s:02d}" for s in sorted(scenes["train"] & scenes["test"]))
+        info["warnings"].append(
+            f"scenes {both} have frames in both train and test, "
+            "so the test frames are not all from unseen scenes"
+        )
     for name in ("pool", "test"):
         missing = [stem for stem in info["plan"][name] if stem not in annotations]
-        if missing:
-            info["warnings"].append(
-                f"{len(missing)} {name} frames have no annotation file and get no boxes"
+        if not missing:
+            continue
+        text = f"{len(missing)} {name} frames have no annotation file"
+        if allow_missing:
+            info["warnings"].append(text + " and get no boxes")
+        else:
+            info["problems"].append(
+                text + "; --allow-missing-annotations treats them as frames "
+                "without a pedestrian"
             )
     return info
 
@@ -287,15 +316,55 @@ def _read_boxes(
     return np.concatenate(pieces or [np.zeros((0, 4), np.float32)]), offsets
 
 
+def fingerprint(arrays: dict[str, np.ndarray]) -> str:
+    """Short digest of the names, types, shapes and bytes of the arrays of a cache."""
+    digest = hashlib.sha256()
+    for key in sorted(arrays):
+        if key != "meta_json":
+            value = np.ascontiguousarray(arrays[key])
+            digest.update(f"{key}|{value.dtype}|{value.shape}|".encode())
+            digest.update(value.tobytes())
+    return digest.hexdigest()[:16]
+
+
+def cache_fingerprint(cache: dict) -> str:
+    """Fingerprint stored in a loaded cache; an older cache has to be written again."""
+    value = cache["meta"].get("fingerprint")
+    if not value:
+        raise ValueError(
+            "the cache has no fingerprint: write it again with ir-restore-prepare"
+        )
+    return value
+
+
+def _identical_to_test(arrays: dict[str, np.ndarray]) -> int:
+    """Number of pool and validation frames equal pixel for pixel to a test frame."""
+
+    def digest(frame: np.ndarray) -> bytes:
+        return hashlib.sha256(frame.tobytes()).digest()
+
+    test = {digest(frame) for frame in arrays["test_frames"]}
+    return sum(
+        digest(frame) in test
+        for key in ("pool_frames", "val_frames")
+        for frame in arrays[key]
+    )
+
+
 def build_cache(
-    source, output, size: int = 256, dry_run: bool = False, **settings
+    source,
+    output,
+    size: int = 256,
+    dry_run: bool = False,
+    allow_missing_annotations: bool = False,
+    **settings,
 ) -> dict:
     """Write the npz cache of resized frames and boxes; returns the survey."""
     output = Path(output)
     if output.suffix != ".npz":
         raise ValueError("the output file must end in .npz")
     with Archive(source) as archive:
-        info = survey(archive, **settings)
+        info = survey(archive, allow_missing_annotations, **settings)
         if dry_run or info["problems"]:
             return info
         frames, annotations, plan = info["frames"], info["annotations"], info["plan"]
@@ -317,11 +386,19 @@ def build_cache(
             members = [frames["test"][pair[index]] for pair in plan["clips"]]
             arrays[f"clip_{side}"] = _read_frames(archive, members, size)
         arrays["clip_names"] = np.array(plan["clips"], dtype="U").reshape(-1, 2)
+        identical = _identical_to_test(arrays)
+        if identical:
+            raise ValueError(
+                f"{identical} pool or validation frames are pixel for pixel "
+                "identical to a test frame"
+            )
         meta = {
             "size": size,
             "settings": settings,
+            "allow_missing_annotations": allow_missing_annotations,
             "counts": info["counts"],
             "planned": info["planned"],
+            "fingerprint": fingerprint(arrays),
         }
         arrays["meta_json"] = np.array(json.dumps(meta))
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -371,6 +448,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--val-residue", type=int, default=3)
     parser.add_argument("--test-count", type=int, default=1000)
     parser.add_argument("--clip-count", type=int, default=300)
+    parser.add_argument(
+        "--allow-missing-annotations",
+        action="store_true",
+        help="count a frame without an annotation file as a frame without boxes",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print counts only")
     args = parser.parse_args(argv)
     settings = {
@@ -382,7 +464,12 @@ def main(argv: list[str] | None = None) -> int:
     }
     try:
         info = build_cache(
-            args.source, args.output, args.size, dry_run=args.dry_run, **settings
+            args.source,
+            args.output,
+            args.size,
+            dry_run=args.dry_run,
+            allow_missing_annotations=args.allow_missing_annotations,
+            **settings,
         )
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)

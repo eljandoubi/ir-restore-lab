@@ -10,11 +10,13 @@ from ir_restore.data import (
     Archive,
     boxes_of,
     build_cache,
+    cache_fingerprint,
     choose_annotation,
     clip_pairs,
     draw_training_frames,
     find_annotations,
     find_frames,
+    fingerprint,
     load_cache,
     main,
     parse_name,
@@ -22,6 +24,7 @@ from ir_restore.data import (
     read_frame,
     read_voc,
     scale_boxes,
+    scenes_of,
     select_indices,
     to_tensor,
 )
@@ -480,18 +483,120 @@ def test_a_source_without_annotation_files_is_a_problem(tmp_path, capsys):
     assert "problem: no annotation files" in capsys.readouterr().out
 
 
+def test_frames_without_an_annotation_are_a_problem_unless_allowed(tmp_path, capsys):
+    train, test = small_splits()
+    members = tiny_members("raw", train, test)
+    del members[f"LLVIP/Annotations/{train[6]}.xml"]
+    source = write_zip(tmp_path / "gap.zip", members)
+    out = tmp_path / "cache.npz"
+    argv = ["--source", str(source), "--output", str(out), "--size", "32"]
+    argv += ["--test-count", "16", "--clip-count", "10"]
+    assert main(argv) == 1
+    text = capsys.readouterr().out
+    assert "problem: 1 pool frames have no annotation file" in text
+    assert "--allow-missing-annotations" in text
+    assert not out.exists()
+    assert main([*argv, "--allow-missing-annotations"]) == 0
+    assert "warning: 1 pool frames have no annotation file and get no boxes" in (
+        capsys.readouterr().out
+    )
+    assert load_cache(out)["meta"]["allow_missing_annotations"] is True
+
+
 def test_frames_without_an_annotation_get_no_boxes_and_a_warning(tmp_path):
     train, test = small_splits()
     members = tiny_members("raw", train, test)
     del members[f"LLVIP/Annotations/{train[6]}.xml"]
     source = write_zip(tmp_path / "gap.zip", members)
-    info = build_cache(source, tmp_path / "cache.npz", size=32, **SETTINGS)
+    info = build_cache(
+        source,
+        tmp_path / "cache.npz",
+        size=32,
+        allow_missing_annotations=True,
+        **SETTINGS,
+    )
     assert info["warnings"] == [
         "1 pool frames have no annotation file and get no boxes"
     ]
     cache = load_cache(tmp_path / "cache.npz")
     assert boxes_of(cache, "pool", 1).shape == (0, 4)
     assert boxes_of(cache, "pool", 0).shape == (1, 4)
+
+
+def test_a_name_in_both_splits_is_a_problem(tmp_path, capsys):
+    train, test = small_splits()
+    members = tiny_members("raw", train, sorted([*test, train[0]]))
+    source = write_zip(tmp_path / "dup.zip", members)
+    code = main(["--source", str(source), "--output", str(tmp_path / "x.npz")])
+    assert code == 1
+    text = capsys.readouterr().out
+    assert (
+        f"problem: 1 frame names are in both train and test, for example {train[0]}"
+        in text
+    )
+    assert not (tmp_path / "x.npz").exists()
+
+
+def test_a_scene_in_both_splits_is_reported_but_does_not_stop_the_build(
+    tmp_path, capsys
+):
+    train, test = small_splits()
+    members = tiny_members("raw", train, test + names_of((3, range(40, 43))))
+    source = write_zip(tmp_path / "scenes.zip", members)
+    code = main(["--source", str(source), "--dry-run"])
+    assert code == 0
+    text = capsys.readouterr().out
+    assert "warning: scenes 03 have frames in both train and test" in text
+    clean = write_zip(tmp_path / "clean.zip", tiny_members("raw", train, test))
+    assert main(["--source", str(clean), "--dry-run"]) == 0
+    assert "scenes" not in capsys.readouterr().out
+
+
+def test_a_pool_frame_equal_to_a_test_frame_is_refused(tmp_path):
+    train, test = small_splits()
+    members = tiny_members("raw", train, test)
+    # the first pool frame and the first test frame now have the same pixels
+    members[f"LLVIP/infrared/test/{test[0]}.png"] = members[
+        f"LLVIP/infrared/train/{train[0]}.png"
+    ]
+    source = write_zip(tmp_path / "leak.zip", members)
+    with pytest.raises(ValueError, match="1 pool or validation frames are pixel"):
+        build_cache(source, tmp_path / "cache.npz", size=32, **SETTINGS)
+    assert not (tmp_path / "cache.npz").exists()
+
+
+def test_the_cache_records_a_fingerprint_of_its_content(raw_zip, tmp_path):
+    build_cache(raw_zip, tmp_path / "a.npz", size=32, **SETTINGS)
+    build_cache(raw_zip, tmp_path / "b.npz", size=32, **SETTINGS)
+    first, second = load_cache(tmp_path / "a.npz"), load_cache(tmp_path / "b.npz")
+    stored = cache_fingerprint(first)
+    assert len(stored) == 16 and stored == cache_fingerprint(second)
+    arrays = {key: value for key, value in first.items() if key != "meta"}
+    assert fingerprint(arrays) == stored
+
+
+def test_the_fingerprint_follows_pixels_order_and_names(raw_zip, tmp_path):
+    build_cache(raw_zip, tmp_path / "a.npz", size=32, **SETTINGS)
+    cache = load_cache(tmp_path / "a.npz")
+    arrays = {key: value for key, value in cache.items() if key != "meta"}
+    base = fingerprint(arrays)
+    pixel = {**arrays, "test_frames": arrays["test_frames"].copy()}
+    pixel["test_frames"][3, 0, 0] ^= 1
+    swapped = {**arrays, "pool_frames": arrays["pool_frames"][::-1].copy()}
+    renamed = {**arrays, "test_names": arrays["test_names"][::-1].copy()}
+    assert (
+        len({base, fingerprint(pixel), fingerprint(swapped), fingerprint(renamed)}) == 4
+    )
+
+
+def test_an_old_cache_without_a_fingerprint_is_refused():
+    with pytest.raises(ValueError, match="fingerprint"):
+        cache_fingerprint({"meta": {}})
+
+
+def test_scenes_of_reads_the_first_two_digits_or_gives_none():
+    assert scenes_of(["010001", "190004", np.str_("190005")]) == [1, 19, 19]
+    assert scenes_of(["010001", "test0001"]) is None
 
 
 def test_the_output_file_must_end_in_npz(raw_zip, tmp_path):

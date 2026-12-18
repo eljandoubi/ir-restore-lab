@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from ir_restore.classical import evaluate_classical
+from ir_restore.data import fingerprint
 
 
 def synthetic_frames(n, size, rng):
@@ -26,10 +27,15 @@ def make_cache_file(path, size=32, pool=12, val=4, test=8, clips=4, seed=0):
     """Write a tiny cache in the layout of `ir-restore-prepare`, one box per frame."""
     rng = np.random.default_rng(seed)
     arrays = {}
+    # the names read like those of LLVIP: two scenes in each split, train scenes 1
+    # and 2 and test scenes 19 and 20
+    first_scene = {"pool": 1, "val": 1, "test": 19}
     for name, count in (("pool", pool), ("val", val), ("test", test)):
         frames, boxes = synthetic_frames(count, size, rng)
         arrays[f"{name}_frames"] = frames
-        arrays[f"{name}_names"] = np.array([f"{name}{i:04d}" for i in range(count)])
+        arrays[f"{name}_names"] = np.array(
+            [f"{first_scene[name] + 2 * i // count:02d}{i:04d}" for i in range(count)]
+        )
         if name != "val":
             arrays[f"{name}_boxes"] = boxes
             arrays[f"{name}_offsets"] = np.arange(count + 1, dtype=np.int64)
@@ -39,7 +45,12 @@ def make_cache_file(path, size=32, pool=12, val=4, test=8, clips=4, seed=0):
     arrays["clip_names"] = np.array(
         [[f"19{i:04d}", f"19{i + 1:04d}"] for i in range(clips)]
     )
-    meta = {"size": size, "settings": {}, "counts": {"pool": pool, "test": test}}
+    meta = {
+        "size": size,
+        "settings": {},
+        "counts": {"pool": pool, "test": test},
+        "fingerprint": fingerprint(arrays),
+    }
     arrays["meta_json"] = np.array(json.dumps(meta))
     np.savez_compressed(path, **arrays)
     return path
