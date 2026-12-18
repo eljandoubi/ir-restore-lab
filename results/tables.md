@@ -141,7 +141,7 @@ Share of the lost mAP recovered:
 
 ## 5. Flicker on static pixels, N = 100
 
-Mean absolute difference between the outputs for two consecutive frames. The static pixels are 55% of each frame. The clean pair sets the floor of the sensor itself. A method below it removes changes that are really there, and a constant output has no flicker at all, so read this table next to table 1. Mean ± sd over seeds, with n - 1 in the sd.
+Mean absolute difference between the outputs for two consecutive frames. The static pixels are 55% of each frame. The clean pair sets the floor of the sensor itself. A method below it removes changes that are really there, and a constant output has no flicker at all, so read this table next to table 1. One seed has flicker rows, so there is no spread.
 
 | method | mean over families | noise | stripe | blur | lowres | mixed |
 | --- | --- | --- | --- | --- | --- | --- |

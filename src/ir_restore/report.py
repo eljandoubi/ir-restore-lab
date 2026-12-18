@@ -383,6 +383,16 @@ def static_note(runs: list[dict], n: int) -> str:
     return f" The static pixels are {share:.0%} of each frame."
 
 
+def flicker_spread(runs: list[dict], n: int) -> str:
+    """The spread sentence of table 5, which depends on how many seeds have rows."""
+    seeds = sum(
+        bool(run["stability"]) for run in runs if run["settings"]["n_train"] == n
+    )
+    if seeds > 1:
+        return " Mean ± sd over seeds, with n - 1 in the sd."
+    return " One seed has flicker rows, so there is no spread." if seeds else ""
+
+
 def cost_caption(cost: dict | None) -> str:
     """What a cost row measures, with the frame size and batch the file records."""
     settings = (cost or {}).get("settings", {})
@@ -443,7 +453,8 @@ def build_tables(results: dict, detail_n: int) -> str:
             + static_note(runs, detail_n)
             + " The clean pair sets the floor of the sensor itself. A method below it "
             "removes changes that are really there, and a constant output has no "
-            "flicker at all, so read this table next to table 1. " + spread,
+            "flicker at all, so read this table next to table 1."
+            + flicker_spread(runs, detail_n),
             flicker_table(runs, detail_n),
         ),
         (

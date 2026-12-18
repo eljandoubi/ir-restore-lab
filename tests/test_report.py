@@ -285,6 +285,27 @@ def test_table_5_says_how_much_of_the_frame_is_static_and_what_the_floor_is(fold
     assert "static pixels are" not in tables(folder).split("## 5.")[1]
 
 
+def test_table_5_says_so_when_only_one_seed_has_flicker_rows(folder):
+    text = tables(folder).split("## 5.")[1].split("## 6.")[0]
+    assert "Mean ± sd over seeds, with n - 1 in the sd." in text
+    assert "no spread" not in text
+    for seed in (1, 2):
+        path = folder / "runs" / f"N100_s{seed}.json"
+        run = json.loads(path.read_text())
+        run["stability"] = []
+        path.write_text(json.dumps(run))
+    text = tables(folder).split("## 5.")[1].split("## 6.")[0]
+    assert "over seeds" not in text
+    assert "One seed has flicker rows, so there is no spread." in text
+    assert "| clean frames (floor) | 0.0200 |" in text
+    path = folder / "runs" / "N100_s0.json"
+    run = json.loads(path.read_text())
+    run["stability"] = []
+    path.write_text(json.dumps(run))
+    text = tables(folder).split("## 5.")[1].split("## 6.")[0]
+    assert "spread" not in text and "over seeds" not in text
+
+
 def test_the_cost_caption_follows_the_frame_size_the_file_records(folder):
     text = tables(folder).split("## 6.")[1]
     assert "milliseconds per 256 x 256 frame" in text
