@@ -64,6 +64,16 @@ def select_indices(n: int, count: int) -> np.ndarray:
     return np.round(np.linspace(0, n - 1, count)).astype(int)
 
 
+def draw_training_frames(
+    pool_frames: np.ndarray, n: int, seed: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Positions and frames of `n` pool frames drawn without replacement by `seed`."""
+    if n > len(pool_frames):
+        raise ValueError(f"cannot draw {n} frames from a pool of {len(pool_frames)}")
+    positions = np.random.default_rng(seed).choice(len(pool_frames), n, replace=False)
+    return positions, pool_frames[positions]
+
+
 def plan_splits(
     train: Iterable[str],
     test: Iterable[str],

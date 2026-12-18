@@ -12,6 +12,7 @@ from ir_restore.data import (
     build_cache,
     choose_annotation,
     clip_pairs,
+    draw_training_frames,
     find_annotations,
     find_frames,
     load_cache,
@@ -233,6 +234,34 @@ def test_select_indices_stay_distinct_when_nearly_all_are_kept():
     picks = select_indices(1001, 1000)
     assert len(set(picks.tolist())) == 1000
     assert picks[0] == 0 and picks[-1] == 1000
+
+
+def test_the_training_draw_follows_the_stated_numpy_call():
+    pool = np.arange(50, dtype=np.uint8).reshape(50, 1, 1)
+    positions, frames = draw_training_frames(pool, 10, seed=3)
+    expected = np.random.default_rng(3).choice(50, 10, replace=False)
+    assert positions.tolist() == expected.tolist()
+    assert frames[:, 0, 0].tolist() == expected.tolist()
+
+
+def test_the_training_draw_has_no_repeats_and_a_full_draw_is_a_permutation():
+    pool = np.zeros((40, 2, 2), dtype=np.uint8)
+    positions, frames = draw_training_frames(pool, 40, seed=0)
+    assert sorted(positions.tolist()) == list(range(40))
+    assert frames.shape == (40, 2, 2)
+    assert len(set(draw_training_frames(pool, 25, seed=1)[0].tolist())) == 25
+
+
+def test_the_training_draw_depends_on_the_seed_only():
+    pool = np.zeros((100, 1, 1), dtype=np.uint8)
+    first = draw_training_frames(pool, 10, seed=0)[0]
+    assert draw_training_frames(pool, 10, seed=0)[0].tolist() == first.tolist()
+    assert draw_training_frames(pool, 10, seed=1)[0].tolist() != first.tolist()
+
+
+def test_the_training_draw_refuses_more_frames_than_the_pool_holds():
+    with pytest.raises(ValueError, match="pool of 5"):
+        draw_training_frames(np.zeros((5, 1, 1), dtype=np.uint8), 6, seed=0)
 
 
 def small_splits():
