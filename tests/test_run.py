@@ -7,7 +7,14 @@ from ir_restore.data import load_cache, to_tensor
 from ir_restore.degrade import FAMILIES, degrade_test_frames, item_seed
 from ir_restore.metrics import Lpips
 from ir_restore.restore import identity_restorer
-from ir_restore.run import mean_over_families, method_label, score_family, score_rows
+from ir_restore.run import (
+    contrast_rows,
+    load_classical,
+    mean_over_families,
+    method_label,
+    score_family,
+    score_rows,
+)
 
 FLOOR = ("degraded", None)
 
@@ -123,3 +130,82 @@ def test_the_family_all_is_the_mean_of_the_family_rows():
         {"method": "flow", "K": 8, "family": "all", "n_frames": 8}
         | {"psnr": 25.0, "ssim": 0.4},
     ]
+
+
+def test_the_classical_files_are_read_for_the_same_test_positions(classical_dir):
+    rows, per_frame = load_classical(classical_dir, np.arange(8))
+    assert len(rows) == 10
+    assert set(per_frame) == set(FAMILIES)
+    assert set(per_frame["noise"]) == {"psnr", "ssim"}
+    assert per_frame["noise"]["psnr"].shape == (8,)
+
+
+def test_classical_scores_for_other_test_frames_are_refused(classical_dir):
+    with pytest.raises(ValueError, match="same --limit-frames"):
+        load_classical(classical_dir, np.arange(4))
+
+
+def test_missing_classical_files_are_reported(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_classical(tmp_path, np.arange(8))
+
+
+SHIFTS = dict(zip(FAMILIES, (1.0, 2.0, 3.0, 4.0, 5.0), strict=True))
+
+
+def make_per_frame(n=6, k=8, lpips=True):
+    rng = np.random.default_rng(0)
+    unet, flow, classical = {}, {}, {}
+    for family in FAMILIES:
+        psnr = rng.uniform(20, 30, n)
+        unet[family] = {"psnr": psnr}
+        flow[family] = {"psnr": psnr + SHIFTS[family]}
+        classical[family] = {"psnr": psnr - 2.0}
+        if lpips:
+            value = rng.uniform(0.1, 0.3, n)
+            unet[family]["lpips"] = value
+            flow[family]["lpips"] = value - 0.01
+            classical[family]["lpips"] = value + 0.05
+    return {("flow", k): flow, ("unet_l1", None): unet, ("classical", None): classical}
+
+
+def test_constant_differences_give_hand_means_and_zero_width_intervals():
+    rows = contrast_rows(make_per_frame(), k=8)
+    table = {(r["contrast"], r["metric"], r["family"]): r for r in rows}
+    assert len(rows) == 24
+    for family, shift in SHIFTS.items():
+        row = table["flow_8 - unet_l1", "psnr", family]
+        assert (row["mean"], row["low"], row["high"]) == (shift, shift, shift)
+    # the pooled difference averages the five families: (1 + 2 + 3 + 4 + 5) / 5
+    assert table["flow_8 - unet_l1", "psnr", "all"]["mean"] == 3.0
+    assert table["flow_8 - unet_l1", "lpips", "all"]["mean"] == -0.01
+    assert table["unet_l1 - classical", "psnr", "noise"]["mean"] == 2.0
+    assert table["unet_l1 - classical", "lpips", "all"]["mean"] == -0.05
+
+
+def test_the_contrast_is_named_after_the_step_count_it_is_given():
+    rows = contrast_rows(make_per_frame(k=2), k=2)
+    assert {r["contrast"] for r in rows} == {"flow_2 - unet_l1", "unet_l1 - classical"}
+
+
+def test_a_metric_that_one_side_lacks_is_left_out():
+    rows = contrast_rows(make_per_frame(lpips=False), k=8)
+    assert len(rows) == 12
+    assert {r["metric"] for r in rows} == {"psnr"}
+
+
+def test_the_interval_surrounds_the_mean_and_depends_on_the_seed_only():
+    per_frame = make_per_frame(n=40)
+    wobble = np.random.default_rng(5).normal(1.0, 1.0, 40)
+    for family in FAMILIES:
+        unet = per_frame["unet_l1", None][family]["psnr"]
+        per_frame["flow", 8][family]["psnr"] = unet + wobble
+    first = contrast_rows(per_frame, k=8)
+    row = next(r for r in first if r["metric"] == "psnr" and r["family"] == "noise")
+    assert row["mean"] == pytest.approx(wobble.mean(), abs=1e-5)
+    # a mean of 40 differences with a spread near 1 has a standard error near 0.16,
+    # so its 95 percent interval is about 0.6 wide
+    assert row["low"] < row["mean"] < row["high"]
+    assert 0.3 < row["high"] - row["low"] < 1.0
+    assert contrast_rows(per_frame, k=8) == first
+    assert contrast_rows(per_frame, k=8, seed=1) != first

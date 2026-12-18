@@ -1,16 +1,20 @@
 """Score restorers on the test frames, one degradation family at a time."""
 
+import json
 from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 
 from ir_restore.data import boxes_of, to_tensor
-from ir_restore.degrade import degrade_test_frames, item_seed
+from ir_restore.degrade import FAMILIES, degrade_test_frames, item_seed
 from ir_restore.detect import MeanAP50, detect
-from ir_restore.metrics import score_frames
+from ir_restore.metrics import paired_bootstrap, score_frames
 from ir_restore.restore import CHUNK_FRAMES, restore_frames
 
 METRICS = ("psnr", "ssim", "lpips")
+CONTRAST_METRICS = ("psnr", "lpips")
+BOOTSTRAP_RESAMPLES = 1000
 
 
 def method_label(method: str, k: int | None) -> str:
@@ -76,3 +80,56 @@ def mean_over_families(rows: list[dict]) -> list[dict]:
         }
         for (method, k), group in groups.items()
     ]
+
+
+def load_classical(results_dir, positions: np.ndarray) -> tuple[list[dict], dict]:
+    """Rows and per-frame scores of ir-restore-classical for these test positions."""
+    folder = Path(results_dir)
+    rows = json.loads((folder / "classical_rows.json").read_text())["rows"]
+    frames = json.loads((folder / "classical_frames.json").read_text())
+    if frames["positions"] != positions.tolist():
+        raise ValueError(
+            "classical_frames.json was made for other test frames: run "
+            "ir-restore-classical with the same --limit-frames"
+        )
+    per_frame = {
+        family: {name: np.asarray(values) for name, values in scores.items()}
+        for family, scores in frames["frames"].items()
+    }
+    return rows, per_frame
+
+
+def contrast_rows(
+    per_frame: dict, k: int, resamples: int = BOOTSTRAP_RESAMPLES, seed: int = 0
+) -> list[dict]:
+    """Paired bootstrap of flow_K minus unet_l1 and of unet_l1 minus classical."""
+    # per_frame[method, K][family][metric] holds per-frame scores; the family "all"
+    # averages the five families of each frame before the frames are resampled
+    flow, unet, classical = ("flow", k), ("unet_l1", None), ("classical", None)
+    rows = []
+    for first, second in ((flow, unet), (unet, classical)):
+        name = f"{method_label(*first)} - {method_label(*second)}"
+        for metric in CONTRAST_METRICS:
+            groups = {
+                family: (per_frame[first][family], per_frame[second][family])
+                for family in FAMILIES
+            }
+            if any(metric not in a or metric not in b for a, b in groups.values()):
+                continue
+            pairs = {f: (a[metric], b[metric]) for f, (a, b) in groups.items()}
+            pairs["all"] = tuple(
+                np.mean([pairs[f][side] for f in FAMILIES], axis=0) for side in (0, 1)
+            )
+            for family, (a, b) in pairs.items():
+                mean, low, high = paired_bootstrap(a, b, resamples, seed)
+                rows.append(
+                    {
+                        "contrast": name,
+                        "metric": metric,
+                        "family": family,
+                        "mean": round(mean, 5),
+                        "low": round(low, 5),
+                        "high": round(high, 5),
+                    }
+                )
+    return rows
