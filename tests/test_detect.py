@@ -5,12 +5,15 @@ from torch import nn
 
 from ir_restore import detect
 from ir_restore.detect import (
+    MeanAP50,
     build_detector,
     detection_batch,
     flip_boxes,
+    map50,
     to_target,
     train_detector,
 )
+from ir_restore.detect import detect as run_detector
 
 
 def rectangle_frames(n=16, size=64, seed=0):
@@ -135,3 +138,130 @@ def test_a_loss_that_is_not_finite_stops_the_training(monkeypatch):
     frames, boxes = rectangle_frames(n=4)
     with pytest.raises(RuntimeError, match="iteration 0"):
         train_detector(frames, boxes, iterations=3, batch_size=2)
+
+
+class BrightBox(nn.Module):
+    """Stand-in detector: the bounding box of the bright pixels of each image."""
+
+    def forward(self, images):
+        assert not self.training
+        found = []
+        for image in images:
+            assert image.shape[0] == 3
+            ys, xs = torch.nonzero(image[0] > 0.5, as_tuple=True)
+            corners = [xs.min(), ys.min(), xs.max() + 1, ys.max() + 1]
+            found.append(
+                {
+                    "boxes": torch.stack(corners).float()[None],
+                    "scores": torch.tensor([0.9]),
+                    "labels": torch.tensor([1]),
+                }
+            )
+        return found
+
+
+def box_frames(n=4, size=64):
+    frames = torch.full((n, 1, size, size), 0.1)
+    boxes = []
+    for i in range(n):
+        x0, y0, x1, y1 = 2 + 3 * i, 4 + i, 12 + 3 * i, 20 + i
+        frames[i, 0, y0:y1, x0:x1] = 0.9
+        boxes.append(np.array([[x0, y0, x1, y1]], dtype=np.float32))
+    return frames, boxes
+
+
+def pred(boxes, scores):
+    return {
+        "boxes": torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4),
+        "scores": torch.tensor(scores, dtype=torch.float32),
+        "labels": torch.ones(len(scores), dtype=torch.int64),
+    }
+
+
+def test_a_perfect_detection_scores_one():
+    meter = MeanAP50()
+    meter.add([pred([[10, 10, 30, 30]], [0.9])], [np.array([[10, 10, 30, 30]])])
+    assert meter.compute() == {"map50": 1.0, "recall": 1.0}
+
+
+def test_finding_one_of_two_boxes_gives_the_interpolated_value():
+    meter = MeanAP50()
+    meter.add(
+        [pred([[10, 10, 30, 30]], [0.9]), pred([], [])],
+        [np.array([[10, 10, 30, 30], [40, 40, 60, 60]]), np.zeros((0, 4))],
+    )
+    scores = meter.compute()
+    # recall stops at 0.5, so the 51 recall thresholds 0, 0.01, ..., 0.5 of the
+    # 101 have precision 1 and the others 0
+    assert scores["map50"] == pytest.approx(51 / 101, abs=1e-4)
+    assert scores["recall"] == 0.5
+
+
+def test_an_iou_below_one_half_is_a_miss_and_above_it_a_hit():
+    truth = [np.array([[0, 0, 10, 10]])]
+    miss, hit = MeanAP50(), MeanAP50()
+    # intersection 50 over union 150 is 1/3, and 80 over 120 is 2/3
+    miss.add([pred([[5, 0, 15, 10]], [0.9])], truth)
+    hit.add([pred([[2, 0, 12, 10]], [0.9])], truth)
+    assert miss.compute() == {"map50": 0.0, "recall": 0.0}
+    assert hit.compute() == {"map50": 1.0, "recall": 1.0}
+
+
+def test_a_false_positive_ranked_first_halves_the_average_precision():
+    truth = [np.array([[0, 0, 10, 10]])]
+    first, last = MeanAP50(), MeanAP50()
+    first.add([pred([[50, 50, 60, 60], [0, 0, 10, 10]], [0.9, 0.5])], truth)
+    last.add([pred([[0, 0, 10, 10], [50, 50, 60, 60]], [0.9, 0.5])], truth)
+    assert first.compute()["map50"] == 0.5
+    assert last.compute()["map50"] == 1.0
+
+
+def test_without_a_true_box_nothing_is_defined():
+    meter = MeanAP50()
+    meter.add([pred([[0, 0, 5, 5]], [0.9])], [np.zeros((0, 4))])
+    assert meter.compute() == {"map50": None, "recall": None}
+
+
+def test_chunks_score_like_one_call():
+    frame_a = (
+        pred([[10, 10, 30, 30]], [0.9]),
+        np.array([[10, 10, 30, 30], [40, 40, 60, 60]]),
+    )
+    frame_b = (pred([[0, 0, 10, 10]], [0.8]), np.array([[0, 0, 10, 10]]))
+    one, two = MeanAP50(), MeanAP50()
+    one.add([frame_a[0], frame_b[0]], [frame_a[1], frame_b[1]])
+    two.add([frame_a[0]], [frame_a[1]])
+    two.add([frame_b[0]], [frame_b[1]])
+    # 2 of 3 boxes found with precision 1: the 67 thresholds up to 0.66 count
+    assert one.compute() == two.compute()
+    assert one.compute()["map50"] == pytest.approx(67 / 101, abs=1e-4)
+    assert one.compute()["recall"] == pytest.approx(2 / 3, abs=1e-4)
+
+
+def test_detect_puts_the_detector_in_eval_mode_and_feeds_three_channels():
+    frames, boxes = box_frames()
+    detector = BrightBox().train()
+    predictions = run_detector(detector, frames, batch_size=3)
+    assert not detector.training
+    assert [p["boxes"][0].tolist() for p in predictions] == [
+        b[0].tolist() for b in boxes
+    ]
+
+
+def test_detect_does_not_depend_on_the_batch_size():
+    frames, _ = box_frames()
+    one = run_detector(BrightBox(), frames, batch_size=1)
+    four = run_detector(BrightBox(), frames, batch_size=4)
+    assert [p["boxes"].tolist() for p in one] == [p["boxes"].tolist() for p in four]
+
+
+def test_map50_of_a_detector_that_finds_every_box_is_one():
+    frames, boxes = box_frames()
+    assert map50(BrightBox(), frames, boxes) == {"map50": 1.0, "recall": 1.0}
+
+
+def test_map50_of_the_untrained_detector_runs_and_stays_in_range():
+    frames, boxes = box_frames()
+    scores = map50(build_detector(min_size=64), frames, boxes)
+    assert 0.0 <= scores["map50"] <= 1.0
+    assert 0.0 <= scores["recall"] <= 1.0

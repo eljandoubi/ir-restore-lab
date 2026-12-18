@@ -3,6 +3,7 @@
 import numpy as np
 import torch
 from torch import nn
+from torchmetrics.detection import MeanAveragePrecision
 from torchvision.models.detection import fasterrcnn_mobilenet_v3_large_fpn
 
 from ir_restore.train import cosine_factor
@@ -102,3 +103,59 @@ def train_detector(
         losses.append(loss.item())
     model.eval()
     return model, losses
+
+
+@torch.no_grad()
+def detect(
+    detector: nn.Module, frames: torch.Tensor, device="cpu", batch_size: int = 16
+) -> list[dict[str, torch.Tensor]]:
+    """Predictions for (n, 1, H, W) frames in [0, 1], the channel repeated to three."""
+    detector.eval()
+    predictions = []
+    for start in range(0, len(frames), batch_size):
+        batch = frames[start : start + batch_size].to(device).repeat(1, 3, 1, 1)
+        for found in detector(list(batch)):
+            predictions.append({key: value.cpu() for key, value in found.items()})
+    return predictions
+
+
+class MeanAP50:
+    """Mean average precision at IoU 0.5, and recall, over frames added in chunks."""
+
+    def __init__(self):
+        self.metric = MeanAveragePrecision(
+            box_format="xyxy",
+            iou_type="bbox",
+            iou_thresholds=[0.5],
+            backend="faster_coco_eval",
+        )
+
+    def add(self, predictions: list[dict[str, torch.Tensor]], boxes) -> None:
+        """Add the predictions for some frames and the (m, 4) true boxes of each."""
+        self.metric.update(predictions, [to_target(frame) for frame in boxes])
+
+    def compute(self) -> dict[str, float | None]:
+        """AP at IoU 0.5 and recall at IoU 0.5; None when there is no true box."""
+        result = self.metric.compute()
+        return {
+            "map50": _defined(result["map_50"]),
+            "recall": _defined(result["mar_100"]),
+        }
+
+
+def _defined(value: torch.Tensor) -> float | None:
+    # torchmetrics reports -1 when there is nothing to score
+    return None if value < 0 else round(float(value), 5)
+
+
+def map50(
+    detector: nn.Module,
+    frames: torch.Tensor,
+    boxes: list[np.ndarray],
+    device="cpu",
+    batch_size: int = 16,
+) -> dict[str, float | None]:
+    """mAP@50 and recall of `detector` on (n, 1, H, W) frames in [0, 1] with boxes."""
+    meter = MeanAP50()
+    meter.add(detect(detector, frames, device, batch_size), boxes)
+    return meter.compute()
