@@ -6,14 +6,17 @@ from helpers import BrightBox
 from ir_restore.data import load_cache, to_tensor
 from ir_restore.degrade import FAMILIES, degrade_test_frames, item_seed
 from ir_restore.metrics import Lpips
+from ir_restore.models import noise_from_seeds
 from ir_restore.restore import identity_restorer
 from ir_restore.run import (
     contrast_rows,
+    detection_rows,
     load_classical,
     mean_over_families,
     method_label,
     score_family,
     score_rows,
+    stability_rows,
 )
 
 FLOOR = ("degraded", None)
@@ -209,3 +212,66 @@ def test_the_interval_surrounds_the_mean_and_depends_on_the_seed_only():
     assert 0.3 < row["high"] - row["low"] < 1.0
     assert contrast_rows(per_frame, k=8) == first
     assert contrast_rows(per_frame, k=8, seed=1) != first
+
+
+def test_detection_rows_carry_the_scores_of_each_restorer():
+    detections = {
+        ("unet_l1", None): {"map50": 0.5, "recall": 0.7},
+        ("flow", 8): {"map50": 0.6, "recall": None},
+    }
+    assert detection_rows(detections, "blur", 100) == [
+        {"method": "unet_l1", "K": None, "family": "blur", "n_frames": 100}
+        | {"map50": 0.5, "recall": 0.7},
+        {"method": "flow", "K": 8, "family": "blur", "n_frames": 100}
+        | {"map50": 0.6, "recall": None},
+    ]
+
+
+def constant_restorer(degraded, seeds):
+    return torch.full_like(degraded, 0.5)
+
+
+def noise_restorer(degraded, seeds):
+    # ignores the degraded frame: 0.5 plus noise with a standard deviation of 0.1
+    return 0.5 + 0.1 * noise_from_seeds(seeds, tuple(degraded.shape[1:]))
+
+
+def test_stability_rows_for_identical_clean_frames_follow_hand_values():
+    clean = torch.full((4, 1, 32, 32), 0.5)
+    restorers = {("unet_l1", None): constant_restorer, ("flow", 8): noise_restorer}
+    rows = stability_rows(clean, clean, "noise", restorers, "identity", 8)
+    flicker = {row["method"]: row["flicker"] for row in rows}
+    assert [(r["method"], r["K"]) for r in rows] == [
+        ("clean", None),
+        ("degraded", None),
+        ("classical", None),
+        ("unet_l1", None),
+        ("flow_independent", 8),
+        ("flow_shared", 8),
+    ]
+    assert {(r["family"], r["n_pairs"]) for r in rows} == {("noise", 4)}
+    # the sensor itself does not change, and a constant output does not flicker
+    assert flicker["clean"] == 0.0
+    assert flicker["unet_l1"] == 0.0
+    # two independent draws of noise with sigma s differ by 2 s / sqrt(pi) on average:
+    # 0.0903 for the degradation with s = 0.08 (the identity filter passes it on)
+    # and 0.1128 for the restorer noise with s = 0.1
+    assert flicker["degraded"] == pytest.approx(0.0903, abs=0.004)
+    assert flicker["classical"] == flicker["degraded"]
+    assert flicker["flow_independent"] == pytest.approx(0.1128, abs=0.005)
+    # the same noise on both frames gives the same output
+    assert flicker["flow_shared"] == 0.0
+
+
+def test_the_clean_row_is_the_difference_of_the_static_clean_frames():
+    clean_a = torch.full((3, 1, 32, 32), 0.5)
+    rows = stability_rows(
+        clean_a,
+        clean_a + 0.02,
+        "blur",
+        {("unet_l1", None): constant_restorer, ("flow", 2): constant_restorer},
+        "identity",
+        2,
+    )
+    assert rows[0]["flicker"] == pytest.approx(0.02, abs=1e-5)
+    assert rows[-1]["K"] == 2

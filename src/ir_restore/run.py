@@ -5,12 +5,15 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+import torch
 
+from ir_restore.classical import classical_restorer
 from ir_restore.data import boxes_of, to_tensor
 from ir_restore.degrade import FAMILIES, degrade_test_frames, item_seed
 from ir_restore.detect import MeanAP50, detect
 from ir_restore.metrics import paired_bootstrap, score_frames
-from ir_restore.restore import CHUNK_FRAMES, restore_frames
+from ir_restore.restore import CHUNK_FRAMES, identity_restorer, restore_frames
+from ir_restore.stability import clip_flicker, flicker, static_mask
 
 METRICS = ("psnr", "ssim", "lpips")
 CONTRAST_METRICS = ("psnr", "lpips")
@@ -133,3 +136,41 @@ def contrast_rows(
                     }
                 )
     return rows
+
+
+def detection_rows(detections: dict, family: str, n_frames: int) -> list[dict]:
+    """Rows with the mAP@50 and recall of each restorer on one family."""
+    return [
+        {"method": method, "K": k, "family": family, "n_frames": n_frames} | scores
+        for (method, k), scores in detections.items()
+    ]
+
+
+def stability_rows(
+    clean_a: torch.Tensor,
+    clean_b: torch.Tensor,
+    family: str,
+    restorers: dict,
+    pipeline: str,
+    k: int,
+) -> list[dict]:
+    """Flicker of the clean pair, degraded frames, classical, unet_l1 and flow_K."""
+    unet, flow = restorers["unet_l1", None], restorers["flow", k]
+    classical = classical_restorer(pipeline)
+    values = [
+        ("clean", None, flicker(clean_a, clean_b, static_mask(clean_a, clean_b))),
+        ("degraded", None, clip_flicker(identity_restorer(), clean_a, clean_b, family)),
+        ("classical", None, clip_flicker(classical, clean_a, clean_b, family)),
+        ("unet_l1", None, clip_flicker(unet, clean_a, clean_b, family)),
+        ("flow_independent", k, clip_flicker(flow, clean_a, clean_b, family)),
+        (
+            "flow_shared",
+            k,
+            clip_flicker(flow, clean_a, clean_b, family, same_noise=True),
+        ),
+    ]
+    return [
+        {"method": method, "K": steps, "family": family, "n_pairs": len(clean_a)}
+        | {"flicker": round(value, 5)}
+        for method, steps, value in values
+    ]
