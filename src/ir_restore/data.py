@@ -1,11 +1,17 @@
 """LLVIP infrared frames and pedestrian boxes: name rules, readers and the cache."""
 
+import io
 import posixpath
 import re
 import xml.etree.ElementTree as ET
+import zipfile
 from collections.abc import Iterable
+from pathlib import Path
 
 import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
 
 SPLITS = ("train", "test")
 _IMAGE = r"[^/]+\.(?:jpe?g|png|bmp)"
@@ -102,3 +108,49 @@ def scale_boxes(
         (scaled[:, 3] - scaled[:, 1]) >= min_side
     )
     return scaled[keep]
+
+
+class Archive:
+    """Read-only access to the members of a zip file or of a folder."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._zip = None
+        if self.path.is_dir():
+            self.names = sorted(
+                p.relative_to(self.path).as_posix()
+                for p in self.path.rglob("*")
+                if p.is_file()
+            )
+        elif self.path.is_file() and zipfile.is_zipfile(self.path):
+            self._zip = zipfile.ZipFile(self.path)
+            self.names = sorted(
+                info.filename for info in self._zip.infolist() if not info.is_dir()
+            )
+        else:
+            raise ValueError(f"{path} is neither a folder nor a zip file")
+
+    def read(self, name: str) -> bytes:
+        """Bytes of one member."""
+        if self._zip is not None:
+            return self._zip.read(name)
+        return (self.path / name).read_bytes()
+
+    def close(self) -> None:
+        if self._zip is not None:
+            self._zip.close()
+
+    def __enter__(self) -> "Archive":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+
+def read_frame(data: bytes, size: int = 256) -> np.ndarray:
+    """Decode to grey, resize to size x size by area averaging, return uint8."""
+    with Image.open(io.BytesIO(data)) as image:
+        grey = np.asarray(image.convert("L"), dtype=np.float32)
+    frame = torch.from_numpy(grey)[None, None]
+    small = F.interpolate(frame, size=(size, size), mode="area")
+    return small[0, 0].round().clamp(0, 255).to(torch.uint8).numpy()

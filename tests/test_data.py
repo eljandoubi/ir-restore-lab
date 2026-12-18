@@ -1,11 +1,17 @@
+import io
+import zipfile
+
 import numpy as np
 import pytest
+from PIL import Image
 
 from ir_restore.data import (
+    Archive,
     choose_annotation,
     find_annotations,
     find_frames,
     parse_name,
+    read_frame,
     read_voc,
     scale_boxes,
 )
@@ -131,3 +137,53 @@ def test_scale_boxes_hand_values():
 
 def test_scale_boxes_keeps_an_empty_set_empty():
     assert scale_boxes(np.zeros((0, 4), np.float32), (64, 48), 32).shape == (0, 4)
+
+
+def png_bytes(array, mode=None):
+    buffer = io.BytesIO()
+    Image.fromarray(array, mode).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_zip_and_folder_sources_list_the_same_members(tmp_path):
+    files = {"a/one.txt": b"1", "a/b/two.txt": b"22", "three.txt": b"333"}
+    folder = tmp_path / "folder"
+    with zipfile.ZipFile(tmp_path / "files.zip", "w") as archive:
+        for name, content in files.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(content)
+            archive.writestr(name, content)
+        archive.writestr("a/empty_folder/", b"")
+    with Archive(tmp_path / "files.zip") as zipped, Archive(folder) as plain:
+        assert zipped.names == plain.names == sorted(files)
+        for name, content in files.items():
+            assert zipped.read(name) == plain.read(name) == content
+
+
+def test_an_archive_must_be_a_folder_or_a_zip_file(tmp_path):
+    (tmp_path / "notes.txt").write_text("not an archive")
+    with pytest.raises(ValueError, match="neither"):
+        Archive(tmp_path / "notes.txt")
+    with pytest.raises(ValueError, match="neither"):
+        Archive(tmp_path / "missing")
+
+
+def test_read_frame_averages_cells_of_the_image():
+    # 3 * row + column, so the means of the four 4 x 4 cells are 6, 10, 18 and 22
+    ramp = (3 * np.arange(8)[:, None] + np.arange(8)[None, :]).astype(np.uint8)
+    assert read_frame(png_bytes(ramp), size=2).tolist() == [[6, 10], [18, 22]]
+
+
+def test_read_frame_turns_colour_into_grey():
+    red = np.zeros((4, 4, 3), dtype=np.uint8)
+    red[..., 0] = 255
+    # luma = 0.299 * 255 = 76.2
+    assert read_frame(png_bytes(red), size=2).tolist() == [[76, 76], [76, 76]]
+
+
+def test_read_frame_resizes_a_wide_image_to_a_square():
+    wide = np.full((48, 64), 90, dtype=np.uint8)
+    frame = read_frame(png_bytes(wide), size=32)
+    assert frame.shape == (32, 32)
+    assert frame.dtype == np.uint8
+    assert np.unique(frame).tolist() == [90]
