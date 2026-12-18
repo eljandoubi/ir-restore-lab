@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ir-restore-lab"
+version = "0.1.0"
+description = "Restoring degraded night-time infrared frames from few clean examples: flow matching, a regression U-Net and classical filters."
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "AbdelKarim ELJANDOUBI" }]
+dependencies = [
+    "numpy",
+    "scipy",
+    "scikit-image",
+    "torch",
+    "torchvision",
+    "lpips",
+    "pillow",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
