@@ -56,6 +56,64 @@ Training uses random 128 x 128 crops with random horizontal flips, batch 16 and 
 
 **Stability.** On the clip pairs, the static mask comes from the clean frames only: both are blurred with a Gaussian of sigma 2 and a pixel is static when the blurred values differ by less than 0.03. The flicker of a set of outputs is the mean absolute difference between the output for frame b and the output for frame a over the static pixels. Both frames of a pair are degraded independently, as they would be in a real stream, and for flow sampling the noise is either independent or shared between them. The conditions are the clean pair, which is the floor set by the sensor itself, the degraded frames, the classical output, `unet_l1`, and the largest K (8 by default) with independent noise and with the same noise on both frames. `ir-restore-run` measures them for the chunks selected by `--stability-n` (100 by default). The rows also hold the share of static pixels, which comes from the clean pair alone. A value below the clean floor does not mean a better restoration: a constant output has no flicker at all, and an output that removes real changes of the scene has less than the sensor. Read the flicker next to the image metrics. The pairs are two frames one frame number apart, restored on their own, so this is a pairwise test of the noise. It is not a video model. With `--limit-frames`, the corruption draws of the clip pairs are seeded by the position of the pair among the selected pairs, so a limited run and a full run do not draw the same noise for the same pair. Inside one run every method sees the same draws.
 
+## Results
+
+These numbers come from one run on a free Colab T4 (region us-central1; public code and public data only). The chunk files record commit `00907cf`. The scores use 150 evenly spaced frames of the 1,000 test frames of the cache, which come from the 7 test scenes, and 2,000 training steps instead of the default 3,000, so that the run fits one session. N = 100 has seeds 0, 1 and 2, and N = 10 and N = 1000 have seed 0 only. K runs over 1, 2, 4 and 8 for N = 100 and over 1 and 8 for the other sizes. The detector scores every chunk of N = 100, and the flicker is measured for seed 0 of N = 100 only. `results/` holds the JSON files, `tables.md`, which has every table with the per-family numbers and the intervals, and three figures. The report starts with two notes, that the chunks differ in K and that the sizes have different numbers of seeds. Both come from the design above.
+
+| method | PSNR (dB) | SSIM | LPIPS | mAP@50 | share of the lost mAP | ms per frame |
+| --- | --- | --- | --- | --- | --- | --- |
+| clean frames | | | | 0.747 | | |
+| degraded | 24.36 | 0.535 | 0.560 | 0.399 | 0.00 | none |
+| classical | 27.60 | 0.778 | 0.318 | 0.498 | 0.28 | 1.5 to 17.8 (cpu) |
+| unet_l1 | 30.25 ± 0.01 | 0.874 | 0.172 | 0.653 | 0.73 | 17.7 |
+| flow_1 | 27.44 ± 0.09 | 0.692 | 0.341 | 0.541 | 0.41 | 17.7 |
+| flow_2 | 28.81 ± 0.05 | 0.814 | 0.212 | not measured | not measured | 35.4 |
+| flow_4 | 28.79 ± 0.01 | 0.831 | 0.177 | not measured | not measured | 70.3 |
+| flow_8 | 28.51 ± 0.12 | 0.833 | 0.165 | 0.599 | 0.58 | 139.3 |
+
+Table: N = 100, all five families together. The PSNR spread is the standard deviation over the seeds. The mAP@50 is the mean over the families, and the detector scored the regressor, flow_1 and flow_8 only.
+
+In short, on these degradations and at this training length the regression U-Net is the better restorer by PSNR and SSIM at every size and by detection at N = 100. The flow model with 8 steps comes out ahead on LPIPS only, by a small margin and at 8 times the sampling time.
+
+What the numbers show. A contrast is a paired difference of the Judges section, and its interval rests on 7 scenes, so it is a rough guide. With several seeds a figure is the mean over the seeds, and a sentence about an interval holds for every seed unless it says otherwise.
+
+- The regression U-Net beats the best classical filter of each family at every size. Over the five families the gain is 2.11, 2.66 and 2.70 dB of PSNR and 0.124, 0.146 and 0.142 of LPIPS for N = 10, 100 and 1000, and none of the scene intervals of these contrasts includes zero.
+- The flow model with 8 steps is 1.11, 1.74 and 2.17 dB below the regressor in PSNR and also below it in SSIM (0.836 against 0.864 at N = 10, 0.833 against 0.874 at N = 100, 0.824 against 0.874 at N = 1000). Its LPIPS is lower by 0.0075, 0.0071 and 0.0110, and the scene interval includes zero at N = 100 for 2 of 3 seeds. The flow model gains a little in LPIPS and loses fidelity, and its sampling takes 8 times as long as one pass of the regressor.
+- One step is the worst setting on both scores at N = 100: 27.44 dB and 0.341 LPIPS, with a PSNR below the classical filters (27.60 dB). From K = 2 to K = 8 the LPIPS keeps falling (0.212, 0.177 and 0.165) while the PSNR peaks at 28.81 dB for K = 2 and 28.79 dB for K = 4 and drops to 28.51 dB for K = 8. This is the trade of fidelity against perceptual quality that the perception-distortion tradeoff [3] describes.
+- More clean frames help the regressor a little and the flow model not at all in this run. The regressor goes from 29.70 dB at N = 10 to 30.25 dB at N = 100 and 30.30 dB at N = 1000, and the flow model with 8 steps from 28.59 to 28.51 and 28.13 dB, with one seed at N = 10 and N = 1000. The training loss of the regressor is lower for the smaller sets (mean of the last 100 steps 0.031, 0.041 and 0.043), so they are fitted more closely. The training length and the size of the network may limit the scores more than N does, and this run cannot tell which.
+- Per family at N = 100, the regressor has the higher PSNR in all five families, and each of these scene intervals excludes zero. The flow model with 8 steps has the lower LPIPS, with an interval below zero, for blur and lowres, and the higher LPIPS, with an interval above zero, for stripe. For noise and mixed at least one interval includes zero.
+- The detector reads 0.747 mAP@50 on the clean frames and 0.399 on the degraded ones, and 0.109 on the mixed family, the lowest of the five. The classical filters recover 28% of the lost mAP, the flow model with 1 and 8 steps 41% and 58%, and the regressor 73%. These are 150 frames and one detector, and the spread over the seeds is in `tables.md`.
+- The flicker on static pixels is 0.0170 for the clean pairs, 0.0191 for the regressor, 0.0226 for the classical filters and 0.0522 for the degraded frames. The flow model with 8 steps gives 0.0247 with independent noise on the two frames and 0.0201 with the same noise on both. Averaged over the families every restorer is above the clean floor, but the regressor goes below it on blur and lowres, and a value below the floor does not mean a better restoration. This is one seed.
+- The regressor takes 17.7 ms per 256 x 256 frame on the T4 and the flow model 17.7, 35.4, 70.3 and 139.3 ms for 1, 2, 4 and 8 steps. Each figure is the median of 20 calls on a batch of 16 frames, and the classical filters run on the CPU.
+- The spread over the 3 seeds of N = 100 is small next to the gaps above: the standard deviation of the PSNR is 0.01 dB for the regressor and 0.12 dB for the flow model with 8 steps.
+
+![Restoration grid](results/restoration_grid.png)
+
+Crops around the first pedestrian of two test frames, for the stripe and blur families at N = 100 with seed 0. The columns are the degraded frame, the classical output, `unet_l1`, `flow_1`, `flow_8` and the clean frame.
+
+Everything up to the report ran on the VM, from the archive that the dataset authors share, with `IR_RESTORE_COMMIT` set to the hash of the code that was uploaded. The commands, in the order they ran:
+
+```
+ir-restore-prepare --source /content/LLVIP.zip --output data/llvip256.npz
+python3 scripts/audit_split.py --source /content/LLVIP.zip --cache data/llvip256.npz
+ir-restore-classical --cache data/llvip256.npz --out results --limit-frames 150 --device cuda
+ir-restore-detector --cache data/llvip256.npz --classical-choice results/classical_choice.json --out results --model models/detector.pt --iterations 1500 --limit-frames 150
+ir-restore-run --cache data/llvip256.npz --out results --ns 100 --seeds 0 --steps 2000 --ks 1 2 4 8 --detector models/detector.pt --model-dir models --limit-frames 150
+ir-restore-run --cache data/llvip256.npz --out results --ns 10 --seeds 0 --steps 2000 --ks 1 8 --detector models/detector.pt --model-dir models --limit-frames 150
+ir-restore-run --cache data/llvip256.npz --out results --ns 1000 --seeds 0 --steps 2000 --ks 1 8 --detector models/detector.pt --model-dir models --limit-frames 150
+ir-restore-run --cache data/llvip256.npz --out results --ns 100 --seeds 1 --steps 2000 --ks 1 2 4 8 --detector models/detector.pt --model-dir models --limit-frames 150 --stability-n 0
+ir-restore-run --cache data/llvip256.npz --out results --ns 100 --seeds 2 --steps 2000 --ks 1 2 4 8 --detector models/detector.pt --model-dir models --limit-frames 150 --stability-n 0
+```
+
+The result files and the weights of the seed 0 chunks were then downloaded, and the report and the figures were made from them on a laptop, with the code of a later commit:
+
+```
+ir-restore-report --results results
+ir-restore-figures --cache data/llvip256.npz --models models --out results --device cpu
+```
+
+The later commits changed tests, documentation, the report, the figures and the input checks, and not what training and scoring compute. A smoke run gives the same result files at the run commit and at the later one, apart from timings, versions and commit hashes. Loaded with the later code, the cache of the run passes the checks and gives the same fingerprint.
+
 ## What is in the repo
 
 ```
@@ -80,6 +138,7 @@ scripts/
   audit_split.py scenes of each split, shared names and shared pixels
 tests/           one file per module, synthetic frames, no download
                  test_smoke.py runs every command in turn on a small synthetic archive
+results/         the result files of the run reported below, tables.md and three figures
 .github/workflows/ci.yml   ruff and pytest on Python 3.11 and 3.12
 ```
 
@@ -112,6 +171,8 @@ ir-restore-run --cache data/llvip256.npz --out results --ns 10 100 1000 --seeds 
 ir-restore-report --results results
 ir-restore-figures --cache data/llvip256.npz --models models --out results
 ```
+
+The run reported in Results used `--limit-frames 150`, 2,000 steps and fewer seeds and values of K, as listed there.
 
 `--source` takes the zip file or a folder, in the original layout (`infrared/<split>/*.jpg` and a folder whose name contains `annotation`) or as `<split>/thermal` next to `<split>/annotations`. `--dry-run` prints what was found and the planned set sizes, and writes nothing. When frames or annotation files are missing, when a name is in both splits, or when a planned frame has no annotation file, the command prints what it found and exits with status 1; `--allow-missing-annotations` turns the last case into a warning.
 
@@ -149,14 +210,14 @@ For a squared-error loss, the ideal velocity field integrated in one Euler step 
 
 - The degradations are synthetic and parametric, applied to the infrared frames of one camera pair at night in one dataset, at 256 x 256. Real sensor degradations, other sensors and other scenes are not tested.
 - The detector is one small Faster R-CNN used as a measuring instrument, with one training seed. The detection numbers carry no spread from the detector itself.
-- Each training size has three restorer seeds, so the spreads are rough.
+- N = 100 has three restorer seeds, and N = 10 and N = 1000 have one, so the spreads are rough and the trend over N rests on single seeds.
 - The classical baseline knows the family of each degradation and is tuned on validation frames degraded at the test severity. The learned models are not told the family. The bank holds local filters only, with no deconvolution and no non-local means, and the choice is made on PSNR alone, which can lower SSIM. It is a modest baseline for blur and low resolution.
 - The test frames come from 7 scenes of one camera set-up. The bootstrap intervals rest on these 7 scenes and say nothing about another camera.
 - Each test frame has one fixed corruption draw per family and one sampler noise seed. The sensitivity of the ranking to another draw or another seed was not tested.
 - The regressor is trained with an L1 loss and no L2 regressor was trained, so the regressor and the one-step flow model estimate different statistics of the clean frame. The regressor starts as the identity while the flow model starts from noise, and no moving average of the weights is used, so a gap between them in a short training may come from that start and not from the loss.
 - The regressor keeps the time layers of the shared U-Net, 284,928 of its 2,809,537 parameters, fed with a constant time. They count in its parameters and its latency.
 - Stability is measured on static pixels of a fixed camera, for two frames one frame number apart. The time between the frames was not verified. It is not a video model and says nothing about moving content.
-- Training is short, 3,000 steps by default, with a small U-Net. A longer run or a larger network could change the order of the methods.
+- Training is short, 3,000 steps by default and 2,000 in the reported run, with a small U-Net. A longer run or a larger network could change the order of the methods, and the flow model is the one that may gain most.
 
 ## License
 
