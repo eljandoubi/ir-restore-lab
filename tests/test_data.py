@@ -8,12 +8,15 @@ from PIL import Image
 from ir_restore.data import (
     Archive,
     choose_annotation,
+    clip_pairs,
     find_annotations,
     find_frames,
     parse_name,
+    plan_splits,
     read_frame,
     read_voc,
     scale_boxes,
+    select_indices,
 )
 
 VOC = b"""<annotation>
@@ -187,3 +190,83 @@ def test_read_frame_resizes_a_wide_image_to_a_square():
     assert frame.shape == (32, 32)
     assert frame.dtype == np.uint8
     assert np.unique(frame).tolist() == [90]
+
+
+def names_of(*scenes):
+    return [f"{scene:02d}{frame:04d}" for scene, frames in scenes for frame in frames]
+
+
+def test_clip_pairs_keep_consecutive_frames_of_one_scene():
+    names = ["010001", "010002", "010004", "020001", "020002"]
+    # 010002 and 010004 have a gap, 010004 and 020001 are in different scenes
+    assert clip_pairs(names) == [("010001", "010002"), ("020001", "020002")]
+
+
+def test_clip_pairs_refuse_a_scene_change_with_consecutive_numbers():
+    assert clip_pairs(["010009", "020010"]) == []
+
+
+def test_clip_pairs_sort_the_names_and_skip_other_files():
+    names = ["020002", "010001", "readme", "010002", "020001", "1234"]
+    assert clip_pairs(names) == [("010001", "010002"), ("020001", "020002")]
+
+
+def test_clip_pairs_overlap_along_a_run():
+    pairs = clip_pairs(["190001", "190002", "190003"])
+    assert pairs == [("190001", "190002"), ("190002", "190003")]
+
+
+def test_select_indices_hand_values():
+    assert select_indices(10, 4).tolist() == [0, 3, 6, 9]
+    assert select_indices(10, 1).tolist() == [0]
+    assert select_indices(10, 0).tolist() == []
+    assert select_indices(5, 10).tolist() == [0, 1, 2, 3, 4]
+
+
+def test_select_indices_stay_distinct_when_nearly_all_are_kept():
+    picks = select_indices(1001, 1000)
+    assert len(set(picks.tolist())) == 1000
+    assert picks[0] == 0 and picks[-1] == 1000
+
+
+def small_splits():
+    train = names_of((1, range(1, 51)), (2, range(1, 51)), (3, range(1, 31)))
+    test = names_of((19, range(1, 21)), (20, range(1, 11)), (20, range(12, 22)))
+    return train, test
+
+
+def test_plan_splits_follow_the_rules_of_the_brief():
+    train, test = small_splits()
+    plan = plan_splits(train, test, test_count=16, clip_count=10)
+    # 130 train frames: positions 0, 6, ..., 126 make 22 pool frames
+    assert plan["pool"] == train[::6]
+    assert len(plan["pool"]) == 22
+    # positions 3, 63 and 123 are the ones with i % 60 == 3
+    assert plan["val"] == [train[3], train[63], train[123]]
+    assert not set(plan["pool"]) & set(plan["val"])
+    assert len(plan["test"]) == 16
+    assert plan["test"][0] == test[0] and plan["test"][-1] == test[-1]
+    assert plan["test"] == sorted(plan["test"])
+    # 19 pairs in scene 19 and 9 + 9 in scene 20 (frame 11 is missing) give 37 pairs
+    assert len(clip_pairs(test)) == 37
+    assert len(plan["clips"]) == 10
+    assert plan["clips"][0] == clip_pairs(test)[0]
+    assert plan["clips"][-1] == clip_pairs(test)[-1]
+
+
+def test_plan_splits_refuse_an_overlap_of_pool_and_validation():
+    train, test = small_splits()
+    with pytest.raises(ValueError, match="overlap"):
+        plan_splits(train, test, pool_stride=3)
+
+
+def test_default_split_sizes_for_twelve_thousand_train_frames():
+    train = names_of(*[(s, range(1, 669)) for s in range(1, 18)], (18, range(1, 670)))
+    test = names_of(*[(s, range(1, 434)) for s in range(19, 26)], (26, range(1, 433)))
+    assert (len(train), len(test)) == (12025, 3463)
+    plan = plan_splits(train, test)
+    # ceil(12025 / 6) pool frames, 3 + 60 k <= 12024 gives k = 0..200 validation frames
+    assert len(plan["pool"]) == 2005
+    assert len(plan["val"]) == 201
+    assert len(plan["test"]) == 1000
+    assert len(plan["clips"]) == 300

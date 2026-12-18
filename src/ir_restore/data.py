@@ -6,6 +6,7 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Iterable
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,48 @@ def parse_name(stem: str) -> tuple[int, int] | None:
     """Scene (first two digits) and frame number (last four) of a six-digit name."""
     match = _FRAME_NAME.fullmatch(stem)
     return (int(match[1]), int(match[2])) if match else None
+
+
+def clip_pairs(names: Iterable[str]) -> list[tuple[str, str]]:
+    """Adjacent names of one scene whose frame numbers differ by exactly one."""
+    ordered = sorted(name for name in names if parse_name(name) is not None)
+    pairs = []
+    for first, second in pairwise(ordered):
+        (scene_a, frame_a), (scene_b, frame_b) = parse_name(first), parse_name(second)
+        if scene_a == scene_b and frame_b - frame_a == 1:
+            pairs.append((first, second))
+    return pairs
+
+
+def select_indices(n: int, count: int) -> np.ndarray:
+    """`count` evenly spaced positions of range(n), or all of them if count >= n."""
+    if count >= n:
+        return np.arange(n)
+    return np.round(np.linspace(0, n - 1, count)).astype(int)
+
+
+def plan_splits(
+    train: Iterable[str],
+    test: Iterable[str],
+    pool_stride: int = 6,
+    val_modulus: int = 60,
+    val_residue: int = 3,
+    test_count: int = 1000,
+    clip_count: int = 300,
+) -> dict[str, list]:
+    """Names of the pool, validation, test and clip sets, from sorted split names."""
+    train, test = sorted(train), sorted(test)
+    pool = train[::pool_stride]
+    val = [name for i, name in enumerate(train) if i % val_modulus == val_residue]
+    if set(pool) & set(val):
+        raise ValueError("the pool and the validation frames must not overlap")
+    pairs = clip_pairs(test)
+    return {
+        "pool": pool,
+        "val": val,
+        "test": [test[i] for i in select_indices(len(test), test_count)],
+        "clips": [pairs[i] for i in select_indices(len(pairs), clip_count)],
+    }
 
 
 def find_frames(names: Iterable[str]) -> dict[str, dict[str, str]]:
