@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from ir_restore.classical import classical_restorer
+from ir_restore.cost import cost_settings, measure_cost
 from ir_restore.data import (
     boxes_of,
     draw_training_frames,
@@ -44,6 +45,7 @@ METRICS = ("psnr", "ssim", "lpips")
 CONTRAST_METRICS = ("psnr", "lpips")
 BOOTSTRAP_RESAMPLES = 1000
 LEARNING_RATE = 3e-4
+COST_BATCH = 16
 FULL = {"base": 32, "batch_size": 16, "crop": 128}
 SMALL = {"base": 8, "batch_size": 4, "crop": 32}
 TRAINING_KEYS = (
@@ -268,6 +270,21 @@ def train_or_load(frames, wanted: dict, path: Path, device, tag: str):
     return model, info
 
 
+def ensure_cost(
+    out: Path, cache: dict, models: dict, choice: dict, base: int, ks, device
+) -> None:
+    """Write cost.json the first time, and again when its settings no longer match."""
+    clean = to_tensor(cache["test_frames"][:COST_BATCH])
+    wanted = cost_settings(device, clean, base, ks)
+    path = out / "cost.json"
+    if path.exists():
+        stored = json.loads(path.read_text())["settings"]
+        if same_settings({key: stored.get(key) for key in wanted}, wanted):
+            return
+    write_json(path, measure_cost(models, choice, clean, wanted))
+    print(f"wrote {path}")
+
+
 def run_chunk(
     cache: dict,
     n: int,
@@ -331,6 +348,7 @@ def run_chunk(
     restorers = {("unet_l1", None): unet_restorer(models["regression"])}
     for k in ks:
         restorers["flow", k] = flow_restorer(models["flow"], k)
+    ensure_cost(out, cache, models, choice, settings["base"], ks, device)
 
     start = time.perf_counter()
     top = max(ks)

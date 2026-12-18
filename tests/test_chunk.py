@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from helpers import BrightBox
 
-from ir_restore import run
+from ir_restore import cost, run
 from ir_restore.classical import evaluate_classical
 from ir_restore.data import draw_training_frames, load_cache
 from ir_restore.degrade import FAMILIES
@@ -15,6 +15,14 @@ from ir_restore.records import load_weights
 from ir_restore.run import main, run_chunk, weights_path
 
 SMALL = {"steps": 3, "ks": (1, 2), "quick": True}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def short_timing():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cost, "REPEATS", 2)
+        patch.setattr(cost, "WARMUP", 0)
+        yield
 
 
 @pytest.fixture
@@ -231,6 +239,24 @@ def test_lpips_scores_and_contrasts_appear_when_a_metric_is_given(
     assert all("lpips" in r for r in result["rows"])
     assert {r["metric"] for r in result["contrasts"]} == {"psnr", "lpips"}
     assert result["settings"]["lpips"] is True
+
+
+def test_the_cost_file_is_written_once_for_the_same_settings(cache, results, tmp_path):
+    models = tmp_path / "models"
+    chunk(cache, results, models)
+    stored = json.loads((results / "cost.json").read_text())
+    assert stored["settings"]["base"] == 8 and stored["settings"]["device"] == "cpu"
+    assert [(r["method"], r["K"]) for r in stored["rows"][:3]] == [
+        ("unet_l1", None),
+        ("flow", 1),
+        ("flow", 2),
+    ]
+    stamp = (results / "cost.json").stat().st_mtime_ns
+    chunk(cache, results, models, seed=1)
+    assert (results / "cost.json").stat().st_mtime_ns == stamp
+    chunk(cache, results, models, seed=2, quick=False, steps=1)
+    rewritten = json.loads((results / "cost.json").read_text())
+    assert rewritten["settings"]["base"] == 32
 
 
 def test_the_crop_never_exceeds_the_frames(cache, results, tmp_path):
