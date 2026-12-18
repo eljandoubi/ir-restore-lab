@@ -375,6 +375,13 @@ def run_chunk(
     test_frames = cache["test_frames"]
     positions = select_indices(len(test_frames), limit or len(test_frames))
     classical_rows, classical_frames = load_classical(out, positions, cache_id)
+    if lpips is not None and any(
+        "lpips" not in scores for scores in classical_frames.values()
+    ):
+        raise ValueError(
+            "the classical files have no LPIPS scores: run ir-restore-classical "
+            "without --no-lpips, or run this command with --no-lpips"
+        )
     choice = load_choice(out / "classical_choice.json", cache_id)
 
     _, frames = draw_training_frames(cache["pool_frames"], n, seed)

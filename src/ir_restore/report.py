@@ -15,7 +15,6 @@ NOT_DEFINED = "not defined"
 NOT_RECORDED = "not recorded"
 MIN_GAP = 0.02
 BASELINES = (("degraded", None), ("classical", None))
-LEARNED = (("unet_l1", None), ("flow", 1), ("flow", 2), ("flow", 4), ("flow", 8))
 DIGITS = {"psnr": 2, "ssim": 4, "lpips": 4}
 TITLES = {"psnr": "PSNR (dB)", "ssim": "SSIM", "lpips": "LPIPS"}
 SETTING_KEYS = (
@@ -81,6 +80,14 @@ def average(values: Iterable[float | None]) -> float | None:
     return float(np.mean(kept)) if kept else None
 
 
+def learned_methods(runs: list[dict]) -> tuple:
+    """unet_l1 and every flow step count that the rows hold, in order."""
+    steps = sorted(
+        {row["K"] for run in runs for row in run["rows"] if row["method"] == "flow"}
+    )
+    return (("unet_l1", None), *(("flow", k) for k in steps))
+
+
 def pick(runs, section: str, field: str, n=None, **match) -> list[float]:
     """Values of `field` in the matching rows of `section`, over the runs of size n."""
     return [
@@ -99,6 +106,12 @@ def per_run_mean(runs, section: str, field: str, n: int, **match) -> list[float]
     return [value for value in means if value is not None]
 
 
+def short_commit(commit) -> str:
+    """Seven characters of a commit hash, with +dirty kept when it is there."""
+    text = str(commit)
+    return text[:7] + ("+dirty" if text.endswith("+dirty") else "")
+
+
 def settings_note(results: dict) -> str:
     """Warnings about chunks made in quick mode, or by other settings or inputs."""
     runs = results["runs"]
@@ -112,13 +125,17 @@ def settings_note(results: dict) -> str:
     differing = [key for key, values in seen.items() if len(values) > 1]
     if differing:
         notes.append("chunks differ in " + ", ".join(differing))
-    commits = {str(run["settings"].get("commit"))[:7] for run in runs}
+    commits = {short_commit(run["settings"].get("commit")) for run in runs}
     for run in runs:
         trained = (run.get("trained_commit") or {}).values()
-        commits |= {str(commit)[:7] for commit in trained if commit}
-    detector_commit = ((results.get("detector") or {}).get("train") or {}).get("commit")
-    if detector_commit:
-        commits.add(str(detector_commit)[:7])
+        commits |= {short_commit(commit) for commit in trained if commit}
+    detector = results.get("detector") or {}
+    for place in (detector.get("train"), detector.get("settings")):
+        if (place or {}).get("commit"):
+            commits.add(short_commit(place["commit"]))
+    dirty = sorted(commit for commit in commits if commit.endswith("+dirty"))
+    if dirty:
+        notes.append("some files were made from uncommitted edits: " + ", ".join(dirty))
     if len(commits) > 1:
         notes.append(
             f"the chunks, the weights and the detector come from {len(commits)} "
@@ -176,7 +193,7 @@ def image_table(runs: list[dict], classical: dict | None) -> str:
         return baselines_table(classical)
     rows = []
     for n in sorted({run["settings"]["n_train"] for run in runs}):
-        for method, k in BASELINES + LEARNED:
+        for method, k in BASELINES + learned_methods(runs):
             where = {"method": method, "K": k, "family": "all"}
             seeds = len(pick(runs, "rows", "psnr", n, **where))
             if seeds:
@@ -189,7 +206,7 @@ def family_table(runs: list[dict], n: int) -> str:
     """Table 2: the metrics of every method on each family, for one training size."""
     rows = []
     for family in FAMILIES:
-        for method, k in BASELINES + LEARNED:
+        for method, k in BASELINES + learned_methods(runs):
             where = {"method": method, "K": k, "family": family}
             if pick(runs, "rows", "psnr", n, **where):
                 cells = metric_cells(runs, "rows", n, **where)
@@ -389,7 +406,8 @@ def build_tables(results: dict, detail_n: int) -> str:
         "a negative LPIPS difference favours the first method. The interval ends are "
         "the range over seeds of the 95 percent bootstrap interval, which draws whole "
         "test scenes with replacement. The scenes column counts the scenes drawn "
-        "from, so a small count means a wide and rough interval."
+        "from. With so few scenes a percentile interval tends to be too narrow, so "
+        "read it as a rough guide."
     )
     detection = (
         "mAP@50 of the detector, mean ± sd over seeds for the learned methods. The "

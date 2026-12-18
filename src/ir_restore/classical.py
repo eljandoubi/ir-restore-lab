@@ -191,6 +191,9 @@ def main(argv: list[str] | None = None) -> int:
     except FileNotFoundError:
         print(f"error: no cache at {args.cache}, run ir-restore-prepare first")
         return 1
+    except ValueError as error:
+        print(f"error: {error}")
+        return 1
     for family, entry in result["choice"].items():
         print(f"{family}: {entry['pipeline']}")
     print(

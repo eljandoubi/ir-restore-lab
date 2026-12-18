@@ -131,6 +131,14 @@ def test_both_kinds_train_on_the_same_crops_and_degradations(monkeypatch):
     assert not torch.equal(seen["flow"][0][1], seen["flow"][1][1])
 
 
+def test_a_loss_that_is_not_finite_stops_the_run():
+    model = UNet(in_channels=1, base=8)
+    with torch.no_grad():
+        model.out_conv.weight.fill_(float("nan"))
+    with pytest.raises(RuntimeError, match="NaN or infinite"):
+        train("regression", toy_frames(), steps=2, batch_size=2, crop=16, model=model)
+
+
 def test_training_returns_a_model_in_eval_mode():
     model = UNet(in_channels=1, base=8)
     trained, _ = train(

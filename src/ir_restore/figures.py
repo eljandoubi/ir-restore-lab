@@ -165,7 +165,13 @@ def step_figure(runs: list[dict], path) -> int:
             )
             unet = pick(runs, "rows", metric, n, method="unet_l1", K=None, **where)
             if unet:
-                axis.axhline(np.mean(unet), color=color, linestyle="--", linewidth=1)
+                axis.axhline(
+                    np.mean(unet),
+                    color=color,
+                    linestyle="--",
+                    linewidth=1,
+                    label=f"unet_l1, N = {n}",
+                )
         if drawn:
             axis.legend(fontsize=6)
         else:

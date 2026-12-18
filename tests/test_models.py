@@ -199,6 +199,36 @@ def test_regression_restores_the_input_before_training():
     assert torch.equal(out, degraded)
 
 
+class ToCondition(torch.nn.Module):
+    """Exact straight-path velocity towards the condition channel."""
+
+    def forward(self, x, t):
+        state, condition = x[:, :1], x[:, 1:2]
+        return (condition - state) / (1 - t).view(-1, 1, 1, 1)
+
+
+def test_the_sampler_feeds_the_state_then_the_condition_and_the_times():
+    recorder = Recorder()
+    degraded = torch.rand(2, 1, 16, 16) * 2 - 1
+    restore_flow(recorder, degraded, [5, 6], steps=3)
+    noise = noise_from_seeds([5, 6], (1, 16, 16))
+    assert len(recorder.inputs) == 3
+    for x, t, expected in zip(
+        recorder.inputs, recorder.times, [0.0, 1 / 3, 2 / 3], strict=True
+    ):
+        # a zero velocity leaves the state at the noise
+        assert torch.equal(x[:, :1], noise)
+        assert torch.equal(x[:, 1:], degraded)
+        assert torch.allclose(t, torch.full((2,), expected))
+
+
+@pytest.mark.parametrize("steps", [1, 2, 4, 8])
+def test_a_field_that_points_at_the_condition_restores_it_in_any_step_count(steps):
+    degraded = torch.rand(2, 1, 16, 16) * 1.8 - 0.9
+    restored = restore_flow(ToCondition(), degraded, [1, 2], steps)
+    assert torch.allclose(restored, degraded, atol=1e-5)
+
+
 def test_flow_restoration_is_seeded_and_in_range():
     model = tiny_unet()
     randomise_output(model)

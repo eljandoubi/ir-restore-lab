@@ -38,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"names in both splits: {len(shared_names)}")
     cache = load_cache(args.cache)
     found = {key: digests(cache[f"{key}_frames"]) for key in ("pool", "val", "test")}
+    clips = digests(cache["clip_a"]) + digests(cache["clip_b"])
     for key, values in found.items():
         print(f"cache {key}: {len(values)} frames, {len(set(values))} pixel sets")
         names = scene_counts(map(str, cache[f"{key}_names"]))
@@ -47,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
         same = len(set(found[first]) & set(found[second]))
         shared_pixels += same
         print(f"cache {first} and {second}: {same} frames with the same pixels")
+    for key in ("pool", "val"):
+        same = len(set(found[key]) & set(clips))
+        shared_pixels += same
+        print(f"cache {key} and the clip frames: {same} frames with the same pixels")
     return int(bool(shared_scenes or shared_names or shared_pixels))
 
 

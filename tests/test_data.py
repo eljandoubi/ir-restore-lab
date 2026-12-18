@@ -565,6 +565,23 @@ def test_a_pool_frame_equal_to_a_test_frame_is_refused(tmp_path):
     assert not (tmp_path / "cache.npz").exists()
 
 
+def test_a_pool_frame_equal_to_a_clip_only_frame_is_refused(tmp_path):
+    train, test = small_splits()
+    plan = plan_splits(train, test, **SETTINGS)
+    # the clip pairs come from all the test names, most of them outside the test set
+    clip_only = sorted(
+        {name for pair in plan["clips"] for name in pair} - set(plan["test"])
+    )
+    assert clip_only
+    members = tiny_members("raw", train, test)
+    members[f"LLVIP/infrared/test/{clip_only[0]}.png"] = members[
+        f"LLVIP/infrared/train/{train[0]}.png"
+    ]
+    source = write_zip(tmp_path / "leak.zip", members)
+    with pytest.raises(ValueError, match="pixel for pixel"):
+        build_cache(source, tmp_path / "cache.npz", size=32, **SETTINGS)
+
+
 def test_the_cache_records_a_fingerprint_of_its_content(raw_zip, tmp_path):
     build_cache(raw_zip, tmp_path / "a.npz", size=32, **SETTINGS)
     build_cache(raw_zip, tmp_path / "b.npz", size=32, **SETTINGS)

@@ -177,6 +177,24 @@ def test_without_chunk_files_only_the_grid_is_drawn(cache_path, workspace, capsy
     assert "not run, no chunk files" in capsys.readouterr().out
 
 
+def test_the_step_figure_labels_the_unet_lines_too(tmp_path, monkeypatch):
+    seen = []
+
+    def keep(figure, path, limit=FILE_LIMIT):
+        seen.append(figure)
+        return 1
+
+    monkeypatch.setattr("ir_restore.figures.save_png", keep)
+    step_figure(load_results(write_results(tmp_path))["runs"], tmp_path / "steps.png")
+    texts = seen[0].axes[0].get_legend().get_texts()
+    assert {text.get_text() for text in texts} == {
+        "flow, N = 10",
+        "flow, N = 100",
+        "unet_l1, N = 10",
+        "unet_l1, N = 100",
+    }
+
+
 def test_a_classical_choice_made_from_another_cache_is_refused(
     cache_path, workspace, capsys
 ):

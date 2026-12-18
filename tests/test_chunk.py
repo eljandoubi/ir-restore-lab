@@ -250,6 +250,14 @@ def test_lpips_scores_and_contrasts_appear_when_a_metric_is_given(
     assert result["settings"]["lpips"] is True
 
 
+def test_lpips_is_refused_when_the_classical_files_have_none(cache, results, tmp_path):
+    with pytest.raises(ValueError, match="no LPIPS scores"):
+        chunk(
+            cache, results, tmp_path / "models", lpips=Lpips(pretrained_backbone=False)
+        )
+    assert not (results / "runs").exists()
+
+
 def test_the_cost_file_is_written_once_for_the_same_settings(cache, results, tmp_path):
     models = tmp_path / "models"
     chunk(cache, results, models)

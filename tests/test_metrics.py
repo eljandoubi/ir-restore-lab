@@ -158,6 +158,18 @@ def test_a_group_bootstrap_weights_each_scene_by_its_frames():
     assert (mean, low, high) == (1.5, 1.0, 3.0)
 
 
+def test_the_weights_of_the_scenes_move_the_median_of_the_resamples():
+    # two scenes of one frame at 10 and one scene of eight frames at 0
+    diff = np.array([10.0, 10.0, *[0.0] * 8])
+    groups = np.array([0, 1, *[2] * 8])
+    mean, low, high = paired_bootstrap(diff, np.zeros(10), groups=groups, level=0.0)
+    assert mean == 2.0
+    # with frame weights the median resample is about 2, a plain mean of scene
+    # means would give 6.7
+    assert low == high
+    assert 1.5 < low < 2.5
+
+
 def test_a_group_bootstrap_with_one_frame_per_group_is_the_frame_bootstrap():
     a = np.random.default_rng(0).normal(size=30)
     plain = paired_bootstrap(a, np.zeros(30), seed=3)

@@ -343,7 +343,12 @@ def _identical_to_test(arrays: dict[str, np.ndarray]) -> int:
     def digest(frame: np.ndarray) -> bytes:
         return hashlib.sha256(frame.tobytes()).digest()
 
-    test = {digest(frame) for frame in arrays["test_frames"]}
+    # the clip frames are test frames too, and most of them are not in the test set
+    test = {
+        digest(frame)
+        for key in ("test_frames", "clip_a", "clip_b")
+        for frame in arrays[key]
+    }
     return sum(
         digest(frame) in test
         for key in ("pool_frames", "val_frames")

@@ -28,6 +28,7 @@ def test_a_clean_archive_and_its_cache_pass(tmp_path, capsys):
     assert "names in both splits: 0" in lines
     assert "cache pool: 22 frames, 22 pixel sets" in lines
     assert "cache pool and test: 0 frames with the same pixels" in lines
+    assert "cache pool and the clip frames: 0 frames with the same pixels" in lines
 
 
 def test_a_shared_scene_gives_exit_status_one(tmp_path, capsys):

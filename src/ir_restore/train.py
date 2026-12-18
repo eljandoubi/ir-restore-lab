@@ -90,4 +90,7 @@ def train(
         schedule.step()
         losses.append(loss.detach())
     model.eval()
-    return model, torch.stack(losses).tolist()
+    history = torch.stack(losses)
+    if not torch.isfinite(history).all():
+        raise RuntimeError("the training loss became NaN or infinite")
+    return model, history.tolist()

@@ -297,3 +297,33 @@ def test_the_cost_caption_follows_the_frame_size_the_file_records(folder):
     del cost["settings"]["frame_size"], cost["settings"]["batch"]
     (folder / "cost.json").write_text(json.dumps(cost))
     assert "Parameters and milliseconds per frame," in tables(folder)
+
+
+def test_a_note_keeps_dirty_commits_and_reads_the_detector_commit(folder):
+    stamp(folder)
+    path = folder / "runs" / "N100_s0.json"
+    run = json.loads(path.read_text())
+    run["settings"]["commit"] = "1111111aaaa+dirty"
+    path.write_text(json.dumps(run))
+    detector = json.loads((folder / "detector.json").read_text())
+    detector["settings"]["commit"] = "deadbeef0000"
+    (folder / "detector.json").write_text(json.dumps(detector))
+    text = tables(folder)
+    assert "come from 3 code versions: 1111111, 1111111+dirty, deadbee." in text
+    assert "Note: some files were made from uncommitted edits: 1111111+dirty." in text
+
+
+def test_every_flow_step_count_of_the_rows_is_a_row_of_tables_1_and_2(folder):
+    for path in (folder / "runs").glob("N100_*.json"):
+        run = json.loads(path.read_text())
+        extra = [dict(row, K=16) for row in run["rows"] if row["K"] == 8]
+        run["rows"] += extra
+        path.write_text(json.dumps(run))
+    text = tables(folder)
+    assert "| 100 | flow_16 | 3 |" in text
+    assert "| stripe | flow_16 |" in text.split("## 2.")[1].split("## 3.")[0]
+    assert "| 10 | flow_16 |" not in text
+
+
+def test_table_3_warns_that_few_scenes_give_a_narrow_interval(folder):
+    assert "tends to be too narrow" in tables(folder).split("## 3.")[1].split("\n\n")[1]

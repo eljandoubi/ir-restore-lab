@@ -241,6 +241,20 @@ def test_both_names_of_the_limit_option_score_fewer_frames(
     assert frames["positions"] == [0, 2, 5, 7]
 
 
+def test_main_refuses_a_cache_that_does_not_match_its_fingerprint(
+    tiny_cache, tmp_path, capsys
+):
+    with np.load(tiny_cache) as stored:
+        arrays = {key: stored[key] for key in stored.files}
+    arrays["test_frames"] = arrays["test_frames"].copy()
+    arrays["test_frames"][0, 0, 0] = 7
+    edited = tmp_path / "edited.npz"
+    np.savez_compressed(edited, **arrays)
+    code = main(["--cache", str(edited), "--out", str(tmp_path / "r"), "--no-lpips"])
+    assert code == 1
+    assert "does not match its fingerprint" in capsys.readouterr().out
+
+
 def test_main_without_a_cache_says_what_to_run(tmp_path, capsys):
     code = main(["--cache", str(tmp_path / "none.npz"), "--no-lpips"])
     assert code == 1

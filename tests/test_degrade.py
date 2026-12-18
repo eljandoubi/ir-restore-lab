@@ -114,6 +114,28 @@ def test_lowres_averages_a_checkerboard_to_grey():
     assert torch.allclose(out, torch.full_like(out, 0.5), atol=1e-5)
 
 
+def test_blur_comes_before_the_column_offsets():
+    # the offsets of the stripes are added to the blurred frame, so they are not blurred
+    frame = random_frames(n=1, size=32)[0]
+    params = {"blur": 1.5, "offset": 0.03}
+    out = apply_degradation(frame, params, torch.Generator().manual_seed(1))
+    offsets = torch.randn((1, 1, 1, 32), generator=torch.Generator().manual_seed(1))
+    blurred = gaussian_blur(frame[None], 1.5)
+    assert torch.allclose(out, (blurred + 0.03 * offsets)[0].clamp(0, 1), atol=1e-6)
+    wrong = gaussian_blur(frame[None] + 0.03 * offsets, 1.5)[0].clamp(0, 1)
+    assert not torch.allclose(out, wrong, atol=1e-4)
+
+
+def test_noise_comes_after_the_blur_and_the_offsets():
+    flat = torch.full((1, 32, 32), 0.5)
+    out = apply_degradation(
+        flat, {"blur": 1.5, "sigma": 0.06}, torch.Generator().manual_seed(2)
+    )
+    noise = torch.randn((1, 1, 32, 32), generator=torch.Generator().manual_seed(2))
+    # a flat frame stays flat under the blur, and the noise is not blurred
+    assert torch.allclose(out, (0.5 + 0.06 * noise)[0].clamp(0, 1), atol=1e-5)
+
+
 def test_lowres_size_when_the_factor_does_not_divide():
     frame = random_frames(n=1, size=32)[0]
     gen = torch.Generator().manual_seed(0)
