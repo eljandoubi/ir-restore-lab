@@ -11,6 +11,11 @@ from ir_restore.models import build_model, flow_loss, regression_loss
 KINDS = ("regression", "flow")
 
 
+def default_device() -> str:
+    """Device name for torch: cuda when a GPU is visible, else cpu."""
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
 def make_batch(
     frames: torch.Tensor, gen: torch.Generator, batch_size: int = 16, crop: int = 128
 ) -> torch.Tensor:

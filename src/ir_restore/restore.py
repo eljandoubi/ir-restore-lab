@@ -9,6 +9,9 @@ from ir_restore.models import restore_flow, restore_regression
 # restorer(degraded (B, 1, H, W) in [0, 1], one seed per item) -> restored, same shape.
 Restorer = Callable[[torch.Tensor, Sequence[int]], torch.Tensor]
 
+# test frames that are degraded, restored and scored together to bound memory
+CHUNK_FRAMES = 100
+
 
 def restore_frames(
     restorer: Restorer,

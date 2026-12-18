@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from ir_restore.models import UNet
-from ir_restore.train import cosine_factor, make_batch, train
+from ir_restore.train import cosine_factor, default_device, make_batch, train
 
 
 def toy_frames(n=8, size=32, seed=0):
@@ -105,3 +105,9 @@ def test_training_returns_a_model_in_eval_mode():
 def test_unknown_kind_is_refused():
     with pytest.raises(ValueError, match="kind"):
         train("diffusion", toy_frames(), steps=1)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_the_default_device_follows_cuda(monkeypatch, available):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
+    assert default_device() == ("cuda" if available else "cpu")

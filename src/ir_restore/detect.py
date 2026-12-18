@@ -1,17 +1,47 @@
 """A small pedestrian detector, used as a measuring instrument for restored frames."""
 
+import argparse
+import json
+import time
+from pathlib import Path
+
 import numpy as np
 import torch
 from torch import nn
 from torchmetrics.detection import MeanAveragePrecision
 from torchvision.models.detection import fasterrcnn_mobilenet_v3_large_fpn
 
-from ir_restore.records import load_weights, save_weights
-from ir_restore.train import cosine_factor
+from ir_restore.classical import classical_restorer
+from ir_restore.data import (
+    boxes_of,
+    draw_training_frames,
+    load_cache,
+    select_indices,
+    to_tensor,
+)
+from ir_restore.degrade import FAMILIES, degrade_test_frames
+from ir_restore.records import (
+    code_version,
+    load_weights,
+    loss_summary,
+    same_settings,
+    save_weights,
+    write_json,
+)
+from ir_restore.restore import CHUNK_FRAMES, restore_frames
+from ir_restore.train import cosine_factor, default_device
 
 SCORE_THRESHOLD = 0.05
 MIN_SIZE = 384
 PEDESTRIAN = 1
+CACHE_KEYS = [
+    "pool_frames",
+    "pool_boxes",
+    "pool_offsets",
+    "test_frames",
+    "test_boxes",
+    "test_offsets",
+]
 
 
 def build_detector(
@@ -180,3 +210,143 @@ def load_detector(path, device="cpu") -> tuple[nn.Module, dict]:
             f"unexpected {list(unexpected)[:3]}"
         )
     return model.to(device).eval(), meta
+
+
+def evaluate_conditions(
+    detector: nn.Module,
+    cache: dict,
+    choice: dict,
+    device="cpu",
+    limit: int | None = None,
+    chunk: int = CHUNK_FRAMES,
+) -> dict:
+    """mAP@50 on the test frames: clean, degraded per family, classical per family."""
+    test_frames = cache["test_frames"]
+    positions = select_indices(len(test_frames), limit or len(test_frames))
+    restorers = {f: classical_restorer(choice[f]["pipeline"]) for f in FAMILIES}
+    clean_meter = MeanAP50()
+    meters = {(m, f): MeanAP50() for f in FAMILIES for m in ("degraded", "classical")}
+    for start in range(0, len(positions), chunk):
+        index = positions[start : start + chunk]
+        boxes = [boxes_of(cache, "test", int(j)) for j in index]
+        clean = to_tensor(test_frames[index])
+        clean_meter.add(detect(detector, clean, device), boxes)
+        for family in FAMILIES:
+            degraded = degrade_test_frames(clean, family, indices=index)
+            restored = restore_frames(restorers[family], degraded, [0] * len(index))
+            meters["degraded", family].add(detect(detector, degraded, device), boxes)
+            meters["classical", family].add(detect(detector, restored, device), boxes)
+    count = {"n_frames": len(positions)}
+    rows = [
+        {"method": method, "K": None, "family": family}
+        | count
+        | meters[method, family].compute()
+        for family in FAMILIES
+        for method in ("degraded", "classical")
+    ]
+    return {"clean": count | clean_meter.compute(), "rows": rows}
+
+
+def prepare_detector(
+    cache: dict, settings: dict, path, device
+) -> tuple[nn.Module, dict]:
+    """The detector in `path` if it has these settings, else train it and save it."""
+    path = Path(path)
+    if path.exists():
+        _, meta = load_weights(path)
+        if same_settings({key: meta.get(key) for key in settings}, settings):
+            print(f"reusing {path}, trained with the same settings")
+            detector, meta = load_detector(path, device)
+            return detector, {"loss": meta["loss"], "seconds": meta["seconds"]}
+    positions, frames = draw_training_frames(
+        cache["pool_frames"], settings["train_frames"], settings["seed"]
+    )
+    boxes = [boxes_of(cache, "pool", int(i)) for i in positions]
+    print(f"training the detector for {settings['iterations']} iterations")
+    start = time.perf_counter()
+    model, losses = train_detector(
+        frames,
+        boxes,
+        iterations=settings["iterations"],
+        batch_size=settings["batch_size"],
+        seed=settings["seed"],
+        device=device,
+        lr=settings["lr"],
+        min_size=settings["min_size"],
+        pretrained_backbone=settings["pretrained_backbone"],
+    )
+    info = {
+        "loss": loss_summary(losses),
+        "seconds": round(time.perf_counter() - start, 1),
+    }
+    save_detector(model, path, settings | info)
+    print(f"trained in {info['seconds']} s, loss {info['loss']}")
+    return model, info
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command ir-restore-detector: train the instrument and write detector.json."""
+    parser = argparse.ArgumentParser(
+        prog="ir-restore-detector",
+        description="Train the pedestrian detector on clean pool frames and score it "
+        "on clean, degraded and classically restored test frames.",
+    )
+    parser.add_argument("--cache", default="data/llvip256.npz")
+    parser.add_argument("--classical-choice", default="results/classical_choice.json")
+    parser.add_argument("--out", default="results")
+    parser.add_argument("--model", default="detector.pt", help="weights file")
+    parser.add_argument("--iterations", type=int, default=1500)
+    parser.add_argument("--train-frames", type=int, default=1000)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=0.02)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--min-size", type=int, default=MIN_SIZE)
+    parser.add_argument(
+        "--no-pretrained", action="store_true", help="no ImageNet weights"
+    )
+    parser.add_argument("--limit-frames", type=int, help="score this many test frames")
+    parser.add_argument("--device", default=default_device())
+    args = parser.parse_args(argv)
+    try:
+        cache = load_cache(args.cache, CACHE_KEYS)
+        choice = json.loads(Path(args.classical_choice).read_text())["choice"]
+    except FileNotFoundError as error:
+        print(
+            f"error: {error.filename} not found: run ir-restore-prepare and "
+            "ir-restore-classical first"
+        )
+        return 1
+    settings = {
+        "train_frames": args.train_frames,
+        "iterations": args.iterations,
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "seed": args.seed,
+        "min_size": args.min_size,
+        "pretrained_backbone": not args.no_pretrained,
+        "pool_frames": len(cache["pool_frames"]),
+        "frame_size": int(cache["pool_frames"].shape[-1]),
+    }
+    print(f"device: {args.device}")
+    try:
+        detector, train_info = prepare_detector(
+            cache, settings, args.model, args.device
+        )
+    except ValueError as error:
+        print(f"error: {error}")
+        return 1
+    start = time.perf_counter()
+    scored = evaluate_conditions(
+        detector, cache, choice, args.device, args.limit_frames
+    )
+    print(f"scored the test frames in {time.perf_counter() - start:.1f} s")
+    report = {
+        "settings": settings
+        | {"score_threshold": SCORE_THRESHOLD, "commit": code_version()},
+        "train": train_info,
+        "clean": scored["clean"],
+        "rows": scored["rows"],
+    }
+    write_json(Path(args.out) / "detector.json", report)
+    print(f"clean mAP@50 {scored['clean']['map50']}, wrote {args.out}/detector.json")
+    return 0

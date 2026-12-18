@@ -1,4 +1,5 @@
 import copy
+import json
 
 import numpy as np
 import pytest
@@ -7,13 +8,19 @@ from torch import nn
 from torchvision.ops.misc import FrozenBatchNorm2d
 
 from ir_restore import detect
+from ir_restore.data import load_cache
+from ir_restore.degrade import FAMILIES
 from ir_restore.detect import (
+    CACHE_KEYS,
     MeanAP50,
     build_detector,
     detection_batch,
+    evaluate_conditions,
     flip_boxes,
     load_detector,
+    main,
     map50,
+    prepare_detector,
     save_detector,
     to_target,
     train_detector,
@@ -154,6 +161,9 @@ class BrightBox(nn.Module):
         for image in images:
             assert image.shape[0] == 3
             ys, xs = torch.nonzero(image[0] > 0.5, as_tuple=True)
+            if len(ys) == 0:
+                found.append(pred([], []))
+                continue
             corners = [xs.min(), ys.min(), xs.max() + 1, ys.max() + 1]
             found.append(
                 {
@@ -329,3 +339,111 @@ def test_a_file_that_is_not_this_detector_is_refused(tmp_path, damage):
     torch.save({"state_dict": state, "meta": {"min_size": 64}}, tmp_path / "x.pt")
     with pytest.raises(ValueError, match="does not hold"):
         load_detector(tmp_path / "x.pt")
+
+
+@pytest.fixture
+def choice(classical_dir):
+    text = (classical_dir / "classical_choice.json").read_text()
+    return json.loads(text)["choice"]
+
+
+def test_conditions_are_scored_per_family_in_the_order_of_the_classical_rows(
+    cache_path, choice
+):
+    cache = load_cache(cache_path, CACHE_KEYS)
+    scored = evaluate_conditions(BrightBox(), cache, choice)
+    pairs = [(row["method"], row["family"]) for row in scored["rows"]]
+    assert pairs == [(m, f) for f in FAMILIES for m in ("degraded", "classical")]
+    assert all(row["K"] is None and row["n_frames"] == 8 for row in scored["rows"])
+    # the stand-in finds the bright rectangle of every clean frame exactly
+    assert scored["clean"] == {"n_frames": 8, "map50": 1.0, "recall": 1.0}
+
+
+def test_a_limit_scores_evenly_spaced_test_frames(cache_path, choice):
+    cache = load_cache(cache_path, CACHE_KEYS)
+    scored = evaluate_conditions(BrightBox(), cache, choice, limit=4)
+    assert scored["clean"]["n_frames"] == 4
+    assert {row["n_frames"] for row in scored["rows"]} == {4}
+
+
+def test_the_chunk_size_does_not_change_the_scores(cache_path, choice):
+    cache = load_cache(cache_path, CACHE_KEYS)
+    small = evaluate_conditions(BrightBox(), cache, choice, chunk=3)
+    large = evaluate_conditions(BrightBox(), cache, choice, chunk=100)
+    assert small == large
+
+
+SETTINGS = {
+    "train_frames": 6,
+    "iterations": 2,
+    "batch_size": 2,
+    "lr": 0.02,
+    "seed": 0,
+    "min_size": 64,
+    "pretrained_backbone": False,
+}
+
+
+def test_a_detector_is_trained_once_for_the_same_settings(cache_path, tmp_path, capsys):
+    cache = load_cache(cache_path, CACHE_KEYS)
+    path = tmp_path / "models" / "detector.pt"
+    _, info = prepare_detector(cache, SETTINGS, path, "cpu")
+    stamp = path.stat().st_mtime_ns
+    _, again = prepare_detector(cache, SETTINGS, path, "cpu")
+    assert path.stat().st_mtime_ns == stamp
+    assert again == info
+    assert "reusing" in capsys.readouterr().out
+    prepare_detector(cache, SETTINGS | {"iterations": 3}, path, "cpu")
+    assert load_detector(path)[1]["iterations"] == 3
+
+
+ARGS = ["--no-pretrained", "--min-size", "64", "--train-frames", "6"] + [
+    "--iterations",
+    "2",
+    "--batch-size",
+    "2",
+    "--limit-frames",
+    "2",
+]
+
+
+def test_the_command_trains_scores_and_writes_the_files(
+    cache_path, classical_dir, tmp_path, capsys
+):
+    out, model = tmp_path / "results", tmp_path / "detector.pt"
+    code = main(
+        ["--cache", str(cache_path), "--out", str(out), "--model", str(model)]
+        + ["--classical-choice", str(classical_dir / "classical_choice.json")]
+        + ARGS
+    )
+    assert code == 0
+    report = json.loads((out / "detector.json").read_text())
+    assert set(report) == {"settings", "train", "clean", "rows"}
+    assert report["settings"]["iterations"] == 2
+    assert report["settings"]["score_threshold"] == 0.05
+    assert report["settings"]["frame_size"] == 32
+    assert report["settings"]["pool_frames"] == 12
+    assert report["settings"]["pretrained_backbone"] is False
+    assert len(report["rows"]) == 10
+    assert report["clean"]["n_frames"] == 2
+    assert set(report["train"]["loss"]) == {"first", "last", "mean_last_100"}
+    assert load_detector(model)[1]["min_size"] == 64
+    assert "clean mAP@50" in capsys.readouterr().out
+
+
+def test_the_command_says_what_to_run_when_a_file_is_missing(tmp_path, capsys):
+    code = main(["--cache", str(tmp_path / "none.npz"), "--out", str(tmp_path)])
+    assert code == 1
+    assert "ir-restore-classical" in capsys.readouterr().out
+
+
+def test_the_command_refuses_a_training_set_larger_than_the_pool(
+    cache_path, classical_dir, tmp_path, capsys
+):
+    code = main(
+        ["--cache", str(cache_path), "--out", str(tmp_path), "--train-frames", "500"]
+        + ["--classical-choice", str(classical_dir / "classical_choice.json")]
+        + ["--model", str(tmp_path / "d.pt"), "--no-pretrained"]
+    )
+    assert code == 1
+    assert "pool of 12" in capsys.readouterr().out
