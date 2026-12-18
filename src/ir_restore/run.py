@@ -1,23 +1,62 @@
-"""Score restorers on the test frames, one degradation family at a time."""
+"""Train the restorers and score them on the test frames, one chunk per N and seed."""
 
+import argparse
 import json
+import time
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from ir_restore.classical import classical_restorer
-from ir_restore.data import boxes_of, to_tensor
+from ir_restore.data import (
+    boxes_of,
+    draw_training_frames,
+    load_cache,
+    select_indices,
+    to_tensor,
+)
 from ir_restore.degrade import FAMILIES, degrade_test_frames, item_seed
-from ir_restore.detect import MeanAP50, detect
-from ir_restore.metrics import paired_bootstrap, score_frames
-from ir_restore.restore import CHUNK_FRAMES, identity_restorer, restore_frames
+from ir_restore.detect import MeanAP50, detect, load_detector
+from ir_restore.metrics import Lpips, paired_bootstrap, score_frames
+from ir_restore.models import build_model
+from ir_restore.records import (
+    code_version,
+    load_weights,
+    loss_summary,
+    same_settings,
+    save_weights,
+    write_json,
+)
+from ir_restore.restore import (
+    CHUNK_FRAMES,
+    flow_restorer,
+    identity_restorer,
+    restore_frames,
+    unet_restorer,
+)
 from ir_restore.stability import clip_flicker, flicker, static_mask
+from ir_restore.train import KINDS, default_device, train
 
 METRICS = ("psnr", "ssim", "lpips")
 CONTRAST_METRICS = ("psnr", "lpips")
 BOOTSTRAP_RESAMPLES = 1000
+LEARNING_RATE = 3e-4
+FULL = {"base": 32, "batch_size": 16, "crop": 128}
+SMALL = {"base": 8, "batch_size": 4, "crop": 32}
+TRAINING_KEYS = (
+    "n_train",
+    "seed",
+    "steps",
+    "batch_size",
+    "crop",
+    "lr",
+    "base",
+    "pool_frames",
+    "frame_size",
+)
 
 
 def method_label(method: str, k: int | None) -> str:
@@ -174,3 +213,229 @@ def stability_rows(
         | {"flicker": round(value, 5)}
         for method, steps, value in values
     ]
+
+
+def weights_path(model_dir, n: int, seed: int, kind: str) -> Path:
+    """File that holds the weights of one model of the chunk (N, seed)."""
+    return Path(model_dir) / f"N{n}_s{seed}_{kind}.pt"
+
+
+def model_from(state: dict, meta: dict, device) -> torch.nn.Module:
+    """U-Net of the kind and width named in `meta`, loaded with `state`."""
+    model = build_model(meta["kind"], meta["base"])
+    model.load_state_dict(state)
+    return model.to(device).eval()
+
+
+def load_model(path, device="cpu") -> tuple[torch.nn.Module, dict]:
+    """Model and settings stored by a chunk run."""
+    state, meta = load_weights(path)
+    return model_from(state, meta, device), meta
+
+
+def train_or_load(frames, wanted: dict, path: Path, device, tag: str):
+    """The model in `path` if it has the settings `wanted`, else train and save it."""
+    if path.exists():
+        state, meta = load_weights(path)
+        if same_settings({key: meta.get(key) for key in wanted}, wanted):
+            print(f"{tag}: reusing {path}")
+            return model_from(state, meta, device), {
+                "loss": meta["loss"],
+                "seconds": meta["seconds"],
+            }
+    torch.manual_seed(wanted["seed"])
+    model = build_model(wanted["kind"], wanted["base"])
+    start = time.perf_counter()
+    model, losses = train(
+        wanted["kind"],
+        frames,
+        steps=wanted["steps"],
+        batch_size=wanted["batch_size"],
+        crop=wanted["crop"],
+        lr=wanted["lr"],
+        seed=wanted["seed"],
+        device=device,
+        model=model,
+    )
+    info = {
+        "loss": loss_summary(losses),
+        "seconds": round(time.perf_counter() - start, 1),
+    }
+    save_weights(model, path, wanted | info)
+    print(
+        f"{tag}: trained {wanted['kind']} in {info['seconds']} s, loss {info['loss']}"
+    )
+    return model, info
+
+
+def run_chunk(
+    cache: dict,
+    n: int,
+    seed: int,
+    steps: int,
+    ks: Sequence[int],
+    detector=None,
+    lpips=None,
+    device="cpu",
+    out_dir="results",
+    model_dir="models",
+    quick: bool = False,
+    limit: int | None = None,
+    stability: bool = False,
+    detector_info: dict | None = None,
+) -> dict:
+    """Train both restorers on N frames, score them, write runs/N{n}_s{seed}.json."""
+    out, tag = Path(out_dir), f"N={n} seed={seed}"
+    size = SMALL if quick else FULL
+    frame_size = int(cache["pool_frames"].shape[-1])
+    settings = {
+        "n_train": n,
+        "seed": seed,
+        "steps": steps,
+        "batch_size": size["batch_size"],
+        "crop": min(size["crop"], frame_size),
+        "lr": LEARNING_RATE,
+        "base": size["base"],
+        "ks": list(ks),
+        "limit_frames": limit,
+        "quick": quick,
+        "lpips": lpips is not None,
+        "detector": detector_info if detector is not None else None,
+        "stability": stability,
+        "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
+        "pool_frames": len(cache["pool_frames"]),
+        "frame_size": frame_size,
+        "commit": code_version(),
+    }
+    path = out / "runs" / f"N{n}_s{seed}.json"
+    if path.exists():
+        done = json.loads(path.read_text())
+        if same_settings(done["settings"], settings):
+            print(f"{tag}: {path} exists, skipped")
+            return done
+        print(f"{tag}: {path} has other settings, running the chunk again")
+
+    test_frames = cache["test_frames"]
+    positions = select_indices(len(test_frames), limit or len(test_frames))
+    classical_rows, classical_frames = load_classical(out, positions)
+    choice = json.loads((out / "classical_choice.json").read_text())["choice"]
+
+    _, frames = draw_training_frames(cache["pool_frames"], n, seed)
+    shared = {k: v for k, v in settings.items() if k in TRAINING_KEYS}
+    models, info = {}, {}
+    for kind in KINDS:
+        wanted = {"kind": kind} | shared
+        models[kind], info[kind] = train_or_load(
+            frames, wanted, weights_path(model_dir, n, seed, kind), device, tag
+        )
+    restorers = {("unet_l1", None): unet_restorer(models["regression"])}
+    for k in ks:
+        restorers["flow", k] = flow_restorer(models["flow"], k)
+
+    start = time.perf_counter()
+    top = max(ks)
+    detect_keys = list(
+        dict.fromkeys([("unet_l1", None), ("flow", min(ks)), ("flow", top)])
+    )
+    rows, detection = list(classical_rows), []
+    per_frame = {key: {} for key in restorers}
+    for family in FAMILIES:
+        scores, found = score_family(
+            restorers, cache, family, positions, lpips, detector, detect_keys, device
+        )
+        for key in restorers:
+            per_frame[key][family] = scores[key]
+        rows += score_rows(scores, family)
+        detection += detection_rows(found, family, len(positions))
+    rows += mean_over_families(rows)
+    per_frame["classical", None] = classical_frames
+    flicker_rows = []
+    if stability:
+        pairs = select_indices(len(cache["clip_a"]), limit or len(cache["clip_a"]))
+        clean_a, clean_b = (to_tensor(cache[f"clip_{s}"][pairs]) for s in "ab")
+        for family in FAMILIES:
+            pipeline = choice[family]["pipeline"]
+            flicker_rows += stability_rows(
+                clean_a, clean_b, family, restorers, pipeline, top
+            )
+    seconds = {f"train_{kind}": info[kind]["seconds"] for kind in KINDS}
+    seconds["evaluate"] = round(time.perf_counter() - start, 1)
+    print(f"{tag}: evaluated in {seconds['evaluate']} s")
+
+    who = {"n_train": n, "seed": seed}
+    result = {
+        "settings": settings,
+        "device": str(device),
+        "rows": [who | row for row in rows],
+        "contrasts": [who | row for row in contrast_rows(per_frame, top)],
+        "detection": [who | row for row in detection],
+        "stability": [who | row for row in flicker_rows],
+        "loss": {kind: info[kind]["loss"] for kind in KINDS},
+        "seconds": seconds,
+    }
+    write_json(path, result)
+    print(f"{tag}: wrote {path}")
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command ir-restore-run: one chunk for every pair of N and seed."""
+    parser = argparse.ArgumentParser(
+        prog="ir-restore-run",
+        description="Train the regression U-Net and the flow model on N clean frames "
+        "and score them on the test frames, one JSON file per N and seed.",
+    )
+    parser.add_argument("--cache", default="data/llvip256.npz")
+    parser.add_argument("--out", default="results")
+    parser.add_argument("--ns", type=int, nargs="+", default=[10, 100, 1000])
+    parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    parser.add_argument("--steps", type=int, default=3000)
+    parser.add_argument("--ks", type=int, nargs="+", default=[1, 2, 4, 8])
+    parser.add_argument("--detector", help="weights from ir-restore-detector")
+    parser.add_argument(
+        "--detect-n", type=int, default=100, help="N scored by detector"
+    )
+    parser.add_argument("--stability-n", type=int, default=100, help="N with flicker")
+    parser.add_argument("--model-dir", default="models")
+    parser.add_argument("--limit-frames", type=int, help="score this many test frames")
+    parser.add_argument("--no-lpips", action="store_true", help="skip LPIPS")
+    parser.add_argument(
+        "--quick", action="store_true", help="tiny U-Net for a smoke run"
+    )
+    parser.add_argument("--device", default=default_device())
+    args = parser.parse_args(argv)
+    print(f"device: {args.device}")
+    try:
+        cache = load_cache(args.cache)
+        detector, detector_info = None, None
+        if args.detector:
+            detector, detector_info = load_detector(args.detector, args.device)
+        lpips = None if args.no_lpips else Lpips(device=args.device)
+        for n in args.ns:
+            for seed in args.seeds:
+                run_chunk(
+                    cache,
+                    n,
+                    seed,
+                    args.steps,
+                    args.ks,
+                    detector=detector if n == args.detect_n else None,
+                    lpips=lpips,
+                    device=args.device,
+                    out_dir=args.out,
+                    model_dir=args.model_dir,
+                    quick=args.quick,
+                    limit=args.limit_frames,
+                    stability=n == args.stability_n,
+                    detector_info=detector_info,
+                )
+    except FileNotFoundError as error:
+        print(
+            f"error: {error.filename} not found: run ir-restore-prepare, "
+            "ir-restore-classical and ir-restore-detector first"
+        )
+        return 1
+    except ValueError as error:
+        print(f"error: {error}")
+        return 1
+    return 0

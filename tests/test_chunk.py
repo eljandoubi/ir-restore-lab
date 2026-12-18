@@ -1,0 +1,300 @@
+import json
+import shutil
+
+import numpy as np
+import pytest
+from helpers import BrightBox
+
+from ir_restore import run
+from ir_restore.classical import evaluate_classical
+from ir_restore.data import draw_training_frames, load_cache
+from ir_restore.degrade import FAMILIES
+from ir_restore.detect import build_detector, save_detector
+from ir_restore.metrics import Lpips
+from ir_restore.records import load_weights
+from ir_restore.run import main, run_chunk, weights_path
+
+SMALL = {"steps": 3, "ks": (1, 2), "quick": True}
+
+
+@pytest.fixture
+def cache(cache_path):
+    return load_cache(cache_path)
+
+
+@pytest.fixture
+def results(classical_dir, tmp_path):
+    folder = tmp_path / "results"
+    shutil.copytree(classical_dir, folder)
+    return folder
+
+
+def chunk(cache, results, models, n=4, seed=0, **kwargs):
+    options = SMALL | {"out_dir": results, "model_dir": models}
+    return run_chunk(cache, n, seed, **(options | kwargs))
+
+
+@pytest.fixture(scope="module")
+def full_chunk(cache_path, classical_dir, tmp_path_factory):
+    base = tmp_path_factory.mktemp("chunk")
+    folder = base / "results"
+    shutil.copytree(classical_dir, folder)
+    result = chunk(
+        load_cache(cache_path),
+        folder,
+        base / "models",
+        detector=BrightBox(),
+        stability=True,
+        detector_info={"iterations": 2},
+    )
+    return result, folder
+
+
+def test_the_chunk_file_holds_the_settings_the_timings_and_the_losses(full_chunk):
+    result, folder = full_chunk
+    assert json.loads((folder / "runs" / "N4_s0.json").read_text()) == result
+    assert set(result) == {
+        "settings",
+        "device",
+        "rows",
+        "contrasts",
+        "detection",
+        "stability",
+        "loss",
+        "seconds",
+    }
+    settings = result["settings"]
+    assert (settings["n_train"], settings["seed"], settings["steps"]) == (4, 0, 3)
+    assert (settings["base"], settings["batch_size"], settings["crop"]) == (8, 4, 32)
+    assert settings["ks"] == [1, 2]
+    assert settings["quick"] is True
+    assert settings["detector"] == {"iterations": 2}
+    assert "commit" in settings
+    assert set(result["loss"]) == {"regression", "flow"}
+    assert set(result["seconds"]) == {"train_regression", "train_flow", "evaluate"}
+
+
+def test_rows_cover_every_method_and_family_with_the_classical_keys(full_chunk):
+    result, _ = full_chunk
+    rows = result["rows"]
+    methods = {(r["method"], r["K"]) for r in rows}
+    assert methods == {
+        ("degraded", None),
+        ("classical", None),
+        ("unet_l1", None),
+        ("flow", 1),
+        ("flow", 2),
+    }
+    assert len(rows) == 5 * 6
+    assert {r["family"] for r in rows} == set(FAMILIES) | {"all"}
+    assert all(
+        r["n_train"] == 4 and r["seed"] == 0 and r["n_frames"] == 8 for r in rows
+    )
+    assert all(
+        set(r)
+        == {"n_train", "seed", "method", "K", "family", "n_frames", "psnr", "ssim"}
+        for r in rows
+    )
+
+
+def test_degraded_and_classical_rows_are_copied_from_the_classical_file(full_chunk):
+    result, folder = full_chunk
+    copied = json.loads((folder / "classical_rows.json").read_text())["rows"]
+    ours = [r for r in result["rows"] if r["method"] in ("degraded", "classical")]
+    ours = [r for r in ours if r["family"] != "all"]
+    assert [(r["method"], r["family"], r["psnr"]) for r in ours] == [
+        (r["method"], r["family"], r["psnr"]) for r in copied
+    ]
+
+
+def test_contrasts_name_the_largest_step_count(full_chunk):
+    result, _ = full_chunk
+    assert {r["contrast"] for r in result["contrasts"]} == {
+        "flow_2 - unet_l1",
+        "unet_l1 - classical",
+    }
+    assert {r["metric"] for r in result["contrasts"]} == {"psnr"}
+    assert len(result["contrasts"]) == 2 * 6
+
+
+def test_detection_covers_the_regressor_and_the_smallest_and_largest_flow(full_chunk):
+    result, _ = full_chunk
+    rows = result["detection"]
+    assert {(r["method"], r["K"]) for r in rows} == {
+        ("unet_l1", None),
+        ("flow", 1),
+        ("flow", 2),
+    }
+    assert len(rows) == 3 * 5
+    assert all({"map50", "recall"} <= set(r) for r in rows)
+
+
+def test_stability_has_six_variants_per_family(full_chunk):
+    result, _ = full_chunk
+    rows = result["stability"]
+    assert len(rows) == 6 * 5
+    assert {r["method"] for r in rows} == {
+        "clean",
+        "degraded",
+        "classical",
+        "unet_l1",
+        "flow_independent",
+        "flow_shared",
+    }
+    assert {r["n_pairs"] for r in rows} == {4}
+
+
+def test_without_a_detector_or_stability_those_rows_are_empty(cache, results, tmp_path):
+    result = chunk(cache, results, tmp_path / "models")
+    assert result["detection"] == [] and result["stability"] == []
+    assert result["settings"]["detector"] is None
+
+
+def test_a_finished_chunk_is_skipped(cache, results, tmp_path, monkeypatch, capsys):
+    first = chunk(cache, results, tmp_path / "models")
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the chunk was run again")
+
+    monkeypatch.setattr(run, "score_family", refuse)
+    monkeypatch.setattr(run, "train", refuse)
+    again = chunk(cache, results, tmp_path / "models")
+    assert again == first
+    assert "skipped" in capsys.readouterr().out
+
+
+def test_a_chunk_made_with_other_settings_is_run_again(
+    cache, results, tmp_path, capsys
+):
+    models = tmp_path / "models"
+    chunk(cache, results, models)
+    again = chunk(cache, results, models, steps=4)
+    assert again["settings"]["steps"] == 4
+    assert "other settings" in capsys.readouterr().out
+    _, meta = load_weights(weights_path(models, 4, 0, "flow"))
+    assert meta["steps"] == 4
+
+
+def test_trained_weights_are_reused_when_only_the_evaluation_changes(
+    cache, results, tmp_path, monkeypatch, capsys
+):
+    models = tmp_path / "models"
+    chunk(cache, results, models)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the model was trained again")
+
+    monkeypatch.setattr(run, "train", refuse)
+    again = chunk(cache, results, models, ks=(1,))
+    assert again["settings"]["ks"] == [1]
+    assert capsys.readouterr().out.count("reusing") == 2
+
+
+def test_both_models_get_the_same_frames_seed_and_steps(
+    cache, results, tmp_path, monkeypatch
+):
+    calls = []
+    real = run.train
+
+    def spy(kind, frames, **kwargs):
+        calls.append((kind, np.array(frames), kwargs))
+        return real(kind, frames, **kwargs)
+
+    monkeypatch.setattr(run, "train", spy)
+    chunk(cache, results, tmp_path / "models", n=5, seed=2)
+    (first, frames_a, args_a), (second, frames_b, args_b) = calls
+    assert (first, second) == ("regression", "flow")
+    _, expected = draw_training_frames(cache["pool_frames"], 5, 2)
+    assert np.array_equal(frames_a, expected) and np.array_equal(frames_b, expected)
+    for key in ("steps", "batch_size", "crop", "lr", "seed"):
+        assert args_a[key] == args_b[key]
+    assert args_a["seed"] == 2
+
+
+def test_a_limit_must_match_the_classical_files(cache, cache_path, results, tmp_path):
+    with pytest.raises(ValueError, match="same --limit-frames"):
+        chunk(cache, results, tmp_path / "models", limit=2)
+    limited = tmp_path / "limited"
+    evaluate_classical(cache_path, limited, limit=2)
+    result = chunk(cache, limited, tmp_path / "models", limit=2, stability=True)
+    assert {r["n_frames"] for r in result["rows"]} == {2}
+    assert {r["n_pairs"] for r in result["stability"]} == {2}
+
+
+def test_lpips_scores_and_contrasts_appear_when_a_metric_is_given(
+    cache, cache_path, tmp_path
+):
+    lpips = Lpips(pretrained_backbone=False)
+    folder = tmp_path / "results"
+    evaluate_classical(cache_path, folder, lpips=lpips)
+    result = chunk(cache, folder, tmp_path / "models", lpips=lpips)
+    assert all("lpips" in r for r in result["rows"])
+    assert {r["metric"] for r in result["contrasts"]} == {"psnr", "lpips"}
+    assert result["settings"]["lpips"] is True
+
+
+def test_the_crop_never_exceeds_the_frames(cache, results, tmp_path):
+    result = chunk(cache, results, tmp_path / "models", quick=False, steps=1, ks=(1,))
+    assert result["settings"]["crop"] == 32
+    assert result["settings"]["base"] == 32
+
+
+def run_command(cache_path, results, models, *extra):
+    return main(
+        ["--cache", str(cache_path), "--out", str(results), "--model-dir", str(models)]
+        + ["--steps", "2", "--ks", "1", "2", "--quick", "--no-lpips", *extra]
+    )
+
+
+def test_the_command_runs_every_listed_chunk_and_prints_the_device(
+    cache_path, results, tmp_path, capsys
+):
+    code = run_command(
+        cache_path, results, tmp_path / "m", "--ns", "4", "6", "--seeds", "0"
+    )
+    text = capsys.readouterr().out
+    assert code == 0
+    assert text.startswith("device: ")
+    for name in ("N4_s0.json", "N6_s0.json"):
+        assert (results / "runs" / name).exists()
+    assert "N=6 seed=0: evaluated in" in text
+    run_command(cache_path, results, tmp_path / "m", "--ns", "4", "6", "--seeds", "0")
+    assert capsys.readouterr().out.count("skipped") == 2
+
+
+def test_detection_and_stability_run_only_for_their_own_n(cache_path, tmp_path):
+    results = tmp_path / "limited"
+    evaluate_classical(cache_path, results, limit=2)
+    detector = tmp_path / "detector.pt"
+    save_detector(build_detector(min_size=64), detector, {"min_size": 64})
+    code = run_command(
+        cache_path,
+        results,
+        tmp_path / "m",
+        *["--ns", "4", "6", "--seeds", "0", "--detector", str(detector)],
+        *["--detect-n", "6", "--stability-n", "4", "--limit-frames", "2"],
+    )
+    assert code == 0
+    four = json.loads((results / "runs" / "N4_s0.json").read_text())
+    six = json.loads((results / "runs" / "N6_s0.json").read_text())
+    assert four["detection"] == [] and len(four["stability"]) == 30
+    assert six["stability"] == [] and len(six["detection"]) == 15
+    assert six["settings"]["detector"]["min_size"] == 64
+
+
+def test_the_command_says_what_to_run_when_the_classical_files_are_missing(
+    cache_path, tmp_path, capsys
+):
+    code = run_command(cache_path, tmp_path / "none", tmp_path / "m", "--ns", "4")
+    assert code == 1
+    assert "ir-restore-classical" in capsys.readouterr().out
+
+
+def test_the_command_refuses_more_frames_than_the_pool_holds(
+    cache_path, results, tmp_path, capsys
+):
+    code = run_command(
+        cache_path, results, tmp_path / "m", "--ns", "500", "--seeds", "0"
+    )
+    assert code == 1
+    assert "pool of 12" in capsys.readouterr().out
