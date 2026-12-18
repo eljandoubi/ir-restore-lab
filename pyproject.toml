@@ -30,6 +30,7 @@ ir-restore-prepare = "ir_restore.data:main"
 ir-restore-classical = "ir_restore.classical:main"
 ir-restore-detector = "ir_restore.detect:main"
 ir-restore-run = "ir_restore.run:main"
+ir-restore-report = "ir_restore.report:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
