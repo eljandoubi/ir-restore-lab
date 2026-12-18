@@ -1,0 +1,128 @@
+{
+ "settings": {
+  "train_frames": 1000,
+  "iterations": 1500,
+  "batch_size": 16,
+  "lr": 0.02,
+  "seed": 0,
+  "min_size": 384,
+  "pretrained_backbone": true,
+  "pool_frames": 2005,
+  "frame_size": 256,
+  "cache": "757cff0126945c1c",
+  "score_threshold": 0.05,
+  "commit": "00907cfdbc7e39667f97a28edc7745219802c72a"
+ },
+ "train": {
+  "loss": {
+   "first": 1.43752,
+   "last": 0.8348,
+   "mean_last_100": 0.78047
+  },
+  "seconds": 304.6,
+  "commit": "00907cfdbc7e39667f97a28edc7745219802c72a"
+ },
+ "clean": {
+  "n_frames": 150,
+  "map50": 0.74722,
+  "recall": 0.85106
+ },
+ "rows": [
+  {
+   "method": "degraded",
+   "K": null,
+   "family": "noise",
+   "n_frames": 150,
+   "map50": 0.48526,
+   "recall": 0.59574
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "noise",
+   "n_frames": 150,
+   "map50": 0.62026,
+   "recall": 0.73404
+  },
+  {
+   "method": "degraded",
+   "K": null,
+   "family": "stripe",
+   "n_frames": 150,
+   "map50": 0.558,
+   "recall": 0.67553
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "stripe",
+   "n_frames": 150,
+   "map50": 0.66102,
+   "recall": 0.7633
+  },
+  {
+   "method": "degraded",
+   "K": null,
+   "family": "blur",
+   "n_frames": 150,
+   "map50": 0.38831,
+   "recall": 0.46543
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "blur",
+   "n_frames": 150,
+   "map50": 0.41152,
+   "recall": 0.49734
+  },
+  {
+   "method": "degraded",
+   "K": null,
+   "family": "lowres",
+   "n_frames": 150,
+   "map50": 0.45375,
+   "recall": 0.56383
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "lowres",
+   "n_frames": 150,
+   "map50": 0.48119,
+   "recall": 0.57713
+  },
+  {
+   "method": "degraded",
+   "K": null,
+   "family": "mixed",
+   "n_frames": 150,
+   "map50": 0.10857,
+   "recall": 0.1383
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "mixed",
+   "n_frames": 150,
+   "map50": 0.31437,
+   "recall": 0.3883
+  }
+ ],
+ "environment": {
+  "python": "3.13.18",
+  "libraries": {
+   "torch": "2.14.1+cu130",
+   "torchvision": "0.29.1+cu130",
+   "torchmetrics": "1.9.0",
+   "lpips": "0.1.4",
+   "faster-coco-eval": "1.8.1",
+   "numpy": "2.4.6",
+   "scipy": "1.16.3",
+   "scikit-image": "0.25.2",
+   "pillow": "13.0.0"
+  },
+  "gpu": "Tesla T4",
+  "cuda": "13.0"
+ }
+}

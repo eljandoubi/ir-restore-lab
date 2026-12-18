@@ -1,0 +1,96 @@
+{
+ "n_frames": 150,
+ "cache": "757cff0126945c1c",
+ "rows": [
+  {
+   "method": "degraded",
+   "K": null,
+   "family": "noise",
+   "n_frames": 150,
+   "psnr": 22.25481,
+   "ssim": 0.34778,
+   "lpips": 0.70591
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "noise",
+   "n_frames": 150,
+   "psnr": 29.8989,
+   "ssim": 0.78758,
+   "lpips": 0.2254
+  },
+  {
+   "method": "degraded",
+   "K": null,
+   "family": "stripe",
+   "n_frames": 150,
+   "psnr": 24.57602,
+   "ssim": 0.50018,
+   "lpips": 0.48554
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "stripe",
+   "n_frames": 150,
+   "psnr": 29.29528,
+   "ssim": 0.86364,
+   "lpips": 0.11976
+  },
+  {
+   "method": "degraded",
+   "K": null,
+   "family": "blur",
+   "n_frames": 150,
+   "psnr": 26.19185,
+   "ssim": 0.75599,
+   "lpips": 0.42686
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "blur",
+   "n_frames": 150,
+   "psnr": 26.23447,
+   "ssim": 0.7212,
+   "lpips": 0.47687
+  },
+  {
+   "method": "degraded",
+   "K": null,
+   "family": "lowres",
+   "n_frames": 150,
+   "psnr": 26.56551,
+   "ssim": 0.76697,
+   "lpips": 0.38329
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "lowres",
+   "n_frames": 150,
+   "psnr": 26.63312,
+   "ssim": 0.80215,
+   "lpips": 0.36447
+  },
+  {
+   "method": "degraded",
+   "K": null,
+   "family": "mixed",
+   "n_frames": 150,
+   "psnr": 22.19145,
+   "ssim": 0.30363,
+   "lpips": 0.79897
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "mixed",
+   "n_frames": 150,
+   "psnr": 25.91773,
+   "ssim": 0.71597,
+   "lpips": 0.40386
+  }
+ ]
+}

@@ -1,0 +1,107 @@
+{
+ "settings": {
+  "device": "cuda",
+  "frame_size": 256,
+  "batch": 16,
+  "base": 32,
+  "ks": [
+   1,
+   2,
+   4,
+   8
+  ],
+  "repeats": 20,
+  "warmup": 3,
+  "pipelines": {
+   "noise": "tv_0.05",
+   "stripe": "destripe",
+   "blur": "unsharp_0.5",
+   "lowres": "median_3",
+   "mixed": "tv_0.05"
+  },
+  "cache": "757cff0126945c1c",
+  "torch": "2.14.1+cu130"
+ },
+ "rows": [
+  {
+   "method": "unet_l1",
+   "K": null,
+   "device": "cuda",
+   "parameters": 2809537,
+   "ms_per_frame": 17.657
+  },
+  {
+   "method": "flow",
+   "K": 1,
+   "device": "cuda",
+   "parameters": 2809825,
+   "ms_per_frame": 17.734
+  },
+  {
+   "method": "flow",
+   "K": 2,
+   "device": "cuda",
+   "parameters": 2809825,
+   "ms_per_frame": 35.386
+  },
+  {
+   "method": "flow",
+   "K": 4,
+   "device": "cuda",
+   "parameters": 2809825,
+   "ms_per_frame": 70.279
+  },
+  {
+   "method": "flow",
+   "K": 8,
+   "device": "cuda",
+   "parameters": 2809825,
+   "ms_per_frame": 139.253
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "noise",
+   "device": "cpu",
+   "parameters": null,
+   "ms_per_frame": 17.767,
+   "pipeline": "tv_0.05"
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "stripe",
+   "device": "cpu",
+   "parameters": null,
+   "ms_per_frame": 1.545,
+   "pipeline": "destripe"
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "blur",
+   "device": "cpu",
+   "parameters": null,
+   "ms_per_frame": 1.663,
+   "pipeline": "unsharp_0.5"
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "lowres",
+   "device": "cpu",
+   "parameters": null,
+   "ms_per_frame": 9.974,
+   "pipeline": "median_3"
+  },
+  {
+   "method": "classical",
+   "K": null,
+   "family": "mixed",
+   "device": "cpu",
+   "parameters": null,
+   "ms_per_frame": 15.779,
+   "pipeline": "tv_0.05"
+  }
+ ]
+}
