@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from helpers import write_results
 
 from ir_restore.degrade import FAMILIES
 from ir_restore.report import (
@@ -13,111 +14,10 @@ from ir_restore.report import (
     span,
 )
 
-METHODS = [
-    ("degraded", None),
-    ("classical", None),
-    ("unet_l1", None),
-    ("flow", 1),
-    ("flow", 8),
-]
-BASE_PSNR = dict(zip(METHODS, (20.0, 22.0, 24.0, 24.5, 23.0), strict=True))
-DETECTED = {("unet_l1", None): 0.60, ("flow", 1): 0.55, ("flow", 8): 0.70}
-STABILITY = {
-    ("clean", None): 0.02,
-    ("degraded", None): 0.09,
-    ("classical", None): 0.05,
-    ("unet_l1", None): 0.04,
-    ("flow_independent", 8): 0.06,
-    ("flow_shared", 8): 0.03,
-}
-
-
-def settings(n, seed, **more):
-    base = {"n_train": n, "seed": seed, "steps": 3, "ks": [1, 8], "quick": False}
-    return (
-        base | {"batch_size": 16, "crop": 128, "base": 32, "limit_frames": None} | more
-    )
-
-
-def image_rows(n, seed):
-    rows = []
-    for family in (*FAMILIES, "all"):
-        for method, k in METHODS:
-            # PSNR of N = 100 is 0.5 dB above N = 10, and each seed adds 1 dB
-            psnr = BASE_PSNR[method, k] + (0.5 if n == 100 else 0.0) + seed
-            rows.append(
-                {"n_train": n, "seed": seed, "method": method, "K": k}
-                | {"family": family, "n_frames": 8, "psnr": psnr}
-                | {"ssim": 0.5 + 0.01 * seed}
-            )
-    return rows
-
-
-def contrast_rows(n, seed):
-    return [
-        {"n_train": n, "seed": seed, "contrast": "flow_8 - unet_l1", "metric": "psnr"}
-        | {"family": family, "mean": 1.0 + 0.1 * seed}
-        | {"low": 0.5 + 0.1 * seed, "high": 1.5 + 0.1 * seed}
-        for family in (*FAMILIES, "all")
-    ]
-
-
-def detection_rows(n, seed):
-    return [
-        {"n_train": n, "seed": seed, "method": method, "K": k, "family": family}
-        | {"n_frames": 8, "map50": value + 0.02 * seed, "recall": 0.9}
-        for family in FAMILIES
-        for (method, k), value in DETECTED.items()
-    ]
-
-
-def stability_rows(n, seed):
-    return [
-        {"n_train": n, "seed": seed, "method": method, "K": k, "family": family}
-        | {"n_pairs": 4, "flicker": value + 0.001 * seed}
-        for family in FAMILIES
-        for (method, k), value in STABILITY.items()
-    ]
-
-
-DETECTOR = {
-    "clean": {"n_frames": 8, "map50": 0.9, "recall": 0.95},
-    "rows": [
-        {"method": method, "K": None, "family": family, "n_frames": 8}
-        | {"map50": 0.895 if (method, family) == ("degraded", "stripe") else value}
-        for family in FAMILIES
-        for method, value in (("degraded", 0.5), ("classical", 0.6))
-    ],
-}
-COST = {
-    "settings": {"device": "cpu"},
-    "rows": [
-        {"method": "unet_l1", "K": None, "device": "cuda", "parameters": 2809537}
-        | {"ms_per_frame": 3.25},
-        {"method": "flow", "K": 8, "device": "cuda", "parameters": 2809825}
-        | {"ms_per_frame": 26.0},
-        {"method": "classical", "K": None, "family": "noise", "pipeline": "tv_0.1"}
-        | {"device": "cpu", "parameters": None, "ms_per_frame": 4.9},
-    ],
-}
-
 
 @pytest.fixture
 def folder(tmp_path):
-    (tmp_path / "runs").mkdir()
-    for n in (10, 100):
-        for seed in (0, 1, 2):
-            run = {
-                "settings": settings(n, seed),
-                "rows": image_rows(n, seed),
-                "contrasts": contrast_rows(n, seed),
-                "detection": detection_rows(n, seed) if n == 100 else [],
-                "stability": stability_rows(n, seed) if n == 100 else [],
-            }
-            (tmp_path / "runs" / f"N{n}_s{seed}.json").write_text(json.dumps(run))
-    (tmp_path / "detector.json").write_text(json.dumps(DETECTOR))
-    (tmp_path / "cost.json").write_text(json.dumps(COST))
-    return tmp_path
+    return write_results(tmp_path)
 
 
 def tables(folder, detail_n=100):
@@ -149,8 +49,7 @@ def test_table_1_gives_mean_and_sd_over_seeds_per_size_and_method(folder):
     assert "| 100 | unet_l1 | 3 | 25.50 ± 1.00 | 0.5100 ± 0.0100 | not run |" in text
     assert "| 10 | degraded | 3 | 21.00 ± 1.00 | 0.5100 ± 0.0100 | not run |" in text
     lines = [line for line in text.splitlines() if line.startswith("| 100 | ")]
-    first_table = lines[:5]
-    labels = [line.split(" | ")[1] for line in first_table]
+    labels = [line.split(" | ")[1] for line in lines[:5]]
     assert labels == ["degraded", "classical", "unet_l1", "flow_1", "flow_8"]
 
 
@@ -176,10 +75,9 @@ def test_table_3_gives_the_mean_difference_and_the_range_of_the_interval_ends(fo
 def test_table_4_shows_the_map_and_the_recovered_share(folder):
     text = tables(folder).split("## 4.")[1].split("## 5.")[0]
     # unet_l1 map 0.60 + 0.02 s over seeds 0, 1, 2 has mean 0.62 and sd 0.02
-    assert (
-        "| noise | 0.900 | 0.500 | 0.600 "
-        "| 0.620 ± 0.020 | 0.570 ± 0.020 | 0.720 ± 0.020 |" in text
-    )
+    expected = "| noise | 0.900 | 0.500 | 0.600 "
+    expected += "| 0.620 ± 0.020 | 0.570 ± 0.020 | 0.720 ± 0.020 |"
+    assert expected in text
     # classical (0.6 - 0.5) / (0.9 - 0.5) = 0.25; unet_l1 shares 0.25, 0.30, 0.35
     assert "| noise | 0.250 | 0.300 ± 0.050 |" in text
     # the stripe degraded map is 0.895, so the gap to 0.9 is below 0.02

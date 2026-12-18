@@ -19,6 +19,7 @@ dependencies = [
     "torchmetrics",
     "faster-coco-eval",
     "lpips",
+    "matplotlib",
     "pillow",
 ]
 
@@ -31,6 +32,7 @@ ir-restore-classical = "ir_restore.classical:main"
 ir-restore-detector = "ir_restore.detect:main"
 ir-restore-run = "ir_restore.run:main"
 ir-restore-report = "ir_restore.report:main"
+ir-restore-figures = "ir_restore.figures:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
