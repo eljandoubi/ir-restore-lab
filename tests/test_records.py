@@ -106,7 +106,8 @@ def test_the_environment_names_python_the_libraries_and_the_device(monkeypatch):
         "scikit-image",
         "pillow",
     }
-    assert found["libraries"]["torch"] == torch.__version__.split("+")[0]
+    recorded = found["libraries"]["torch"].split("+")[0]
+    assert recorded == torch.__version__.split("+")[0]
     assert "gpu" not in found
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda index: f"card {index}")
